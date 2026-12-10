@@ -51,6 +51,12 @@ struct ImageArtifact {
 enum class VideoJobStatus : std::uint8_t { queued, in_progress, completed, failed };
 enum class DeleteResult : std::uint8_t { ok, not_found, conflict };
 struct ArtifactLookup { enum class Status : std::uint8_t { ok, not_found, not_ready } status = Status::not_found; std::shared_ptr<ArtifactFile> file; };
+struct PreviewLookup {
+  enum class Status : std::uint8_t { ok, not_found, not_ready } status = Status::not_found;
+  std::vector<std::uint8_t> png;
+  std::uint64_t seq = 0;
+  int step = 0, steps = 0, width = 0, height = 0;
+};
 
 struct VideoRecord {
   std::string id, model, size_label;
@@ -67,6 +73,10 @@ struct VideoRecord {
   std::shared_ptr<ArtifactFile> artifact;
   std::filesystem::path output_path;
   ScopedTempFiles temp_inputs;
+  mutable std::mutex preview_mu;
+  std::vector<std::uint8_t> preview_png;
+  std::uint64_t preview_seq = 0;
+  int preview_step = 0, preview_steps = 0, preview_width = 0, preview_height = 0;
 };
 
 inline double since_ms(Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); }
@@ -124,6 +134,8 @@ struct ServerCore {
   std::vector<nlohmann::json> list_videos(bool asc);
   std::optional<nlohmann::json> get_video_json(const std::string& id);
   ArtifactLookup get_video_artifact(const std::string& id);
+  PreviewLookup get_video_preview(const std::string& id);
+  std::optional<nlohmann::json> cancel_video(const std::string& id);
   DeleteResult delete_video(const std::string& id);
   void handle_video_events(httplib::Response& res, std::string_view id);
   void store_image_artifact(const std::string& id, std::shared_ptr<ArtifactFile> file, std::string content_type);

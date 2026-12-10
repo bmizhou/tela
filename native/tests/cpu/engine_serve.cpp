@@ -595,6 +595,8 @@ void test_openai_videos_contract() {
   bool hold = false;
   bool entered = false;
   bool fail_next = false;
+  bool emit_preview = false;
+  std::atomic<int> cancel_calls{0};
   std::vector<std::string> rendered_prompts;
 
   const std::string fake_mp4("\x00\x00\x00\x18" "ftypmp42\x00\x00\x00\x00mp42", 20);
@@ -606,21 +608,45 @@ void test_openai_videos_contract() {
   backend.work_dir = tmp.dir / "work";
   backend.job_ttl_s = 1800;
   backend.max_video_jobs = 8;
+  backend.cancel = [&] {
+    cancel_calls.fetch_add(1, std::memory_order_relaxed);
+    {
+      std::lock_guard<std::mutex> lk(gate_mu);
+      hold = false;
+    }
+    gate_cv.notify_all();
+  };
   backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn& on_progress) -> cli::RenderResult {
+    bool send_pv = false;
     {
       std::lock_guard<std::mutex> lk(gate_mu);
       rendered_prompts.push_back(spec.prompt);
+      send_pv = emit_preview;
       if (fail_next) {
         fail_next = false;
         throw std::runtime_error("simulated GPU failure");
       }
     }
     if (on_progress) on_progress(40);
+    if (send_pv && spec.on_preview) {
+      std::vector<std::uint8_t> pv(fake_png.begin(), fake_png.end());
+      spec.on_preview(std::move(pv), 64, 64, 2, 5);
+    }
     if (spec.prompt == "hold-job") {
       std::unique_lock<std::mutex> lk(gate_mu);
       entered = true;
       gate_cv.notify_all();
       gate_cv.wait(lk, [&] { return !hold; });
+      if (cancel_calls.load(std::memory_order_relaxed) > 0 && spec.prompt == "hold-job") {
+        // Still allow normal completion unless simulated cancel-throw is requested via prompt.
+      }
+    }
+    if (spec.prompt == "hold-cancel-job") {
+      std::unique_lock<std::mutex> lk(gate_mu);
+      entered = true;
+      gate_cv.notify_all();
+      gate_cv.wait(lk, [&] { return !hold; });
+      throw std::runtime_error("render cancelled");
     }
     write_bytes(spec.out, fake_mp4);
     return cli::RenderResult{spec.out, 3.0, 2.0, 0.2, 0.1, 0.0, 1.5, 0.3, 0.1, false,
@@ -749,6 +775,57 @@ void test_openai_videos_contract() {
                                     "application/json");
   require(vid_wh && vid_wh->status == 202 && nlohmann::json::parse(vid_wh->body)["size"] == "640x480",
           "/v1/videos explicit width+height beats size");
+
+  const auto pv_409 = cli_http.Get("/v1/videos/" + id1 + "/preview");
+  require(pv_409 && pv_409->status == 409, "GET /preview before preview frame exists returns 409");
+  const auto pv_404 = cli_http.Get("/v1/videos/vid_missing/preview");
+  require(pv_404 && pv_404->status == 404, "GET /preview for missing job returns 404");
+
+  {
+    std::lock_guard<std::mutex> lk(gate_mu);
+    emit_preview = true;
+  }
+  const auto r_pv = cli_http.Post("/v1/videos", R"({"prompt":"preview-job","frames":4})", "application/json");
+  require(r_pv && r_pv->status == 202, "preview-job queued");
+  const std::string id_pv = nlohmann::json::parse(r_pv->body)["id"].get<std::string>();
+  const nlohmann::json pv_done = wait_video_status(cli_http, id_pv, "completed");
+  require(pv_done["preview_seq"].get<std::uint64_t>() >= 1 && pv_done["preview_step"] == 2 && pv_done["preview_steps"] == 5,
+          "completed job metadata tracks preview_seq, preview_step, and preview_steps");
+  const auto pv_200 = cli_http.Get("/v1/videos/" + id_pv + "/preview");
+  require(pv_200 && pv_200->status == 200 && pv_200->body == fake_png &&
+              pv_200->get_header_value("Content-Type") == "image/png" &&
+              pv_200->get_header_value("X-Preview-Step") == "2" &&
+              pv_200->get_header_value("X-Preview-Steps") == "5",
+          "GET /preview streams latest PNG frame and step headers");
+
+  {
+    std::lock_guard<std::mutex> lk(gate_mu);
+    hold = true;
+    entered = false;
+    emit_preview = false;
+  }
+  const int before_cancel = cancel_calls.load(std::memory_order_relaxed);
+  const auto r_hc = cli_http.Post("/v1/videos", R"({"prompt":"hold-cancel-job","frames":4})", "application/json");
+  require(r_hc && r_hc->status == 202, "hold-cancel-job queued");
+  const std::string id_hc = nlohmann::json::parse(r_hc->body)["id"].get<std::string>();
+  {
+    std::unique_lock<std::mutex> lk(gate_mu);
+    gate_cv.wait(lk, [&] { return entered; });
+  }
+  const auto r_q_cancel = cli_http.Post("/v1/videos", R"({"prompt":"queued-never-run","frames":4})", "application/json");
+  require(r_q_cancel && r_q_cancel->status == 202, "queued-never-run queued");
+  const std::string id_qc = nlohmann::json::parse(r_q_cancel->body)["id"].get<std::string>();
+  const auto res_qc = cli_http.Post("/v1/videos/" + id_qc + "/cancel", "", "application/json");
+  require(res_qc && res_qc->status == 200 && nlohmann::json::parse(res_qc->body)["status"] == "failed",
+          "POST /cancel on queued job marks it failed immediately");
+  const auto res_hc = cli_http.Post("/v1/videos/" + id_hc + "/cancel", "", "application/json");
+  require(res_hc && res_hc->status == 200, "POST /cancel on in_progress job returns 200");
+  require(cancel_calls.load(std::memory_order_relaxed) == before_cancel + 1,
+          "POST /cancel on in_progress job invokes backend.cancel");
+  const nlohmann::json hc_failed = wait_video_status(cli_http, id_hc, "failed");
+  require(hc_failed["status"] == "failed", "cancelled in_progress job transitions to failed");
+  const auto res_cancel_404 = cli_http.Post("/v1/videos/vid_missing/cancel", "", "application/json");
+  require(res_cancel_404 && res_cancel_404->status == 404, "POST /cancel on missing job returns 404");
 
   server.stop();
 }

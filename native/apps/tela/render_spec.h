@@ -13,6 +13,7 @@
 #include <charconv>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -38,6 +39,8 @@ struct BadRequest : std::runtime_error {
   std::optional<std::string> code;
 };
 
+using PreviewFn = std::function<void(std::vector<std::uint8_t> png, int width, int height, int step, int steps)>;
+
 struct RenderSpec {
   std::string prompt, prompt_neg, model, size, out;
   std::vector<std::string> refs, options;
@@ -47,6 +50,7 @@ struct RenderSpec {
   std::uint64_t seed = 0;
   engine::VideoEncodeOptions video_encode{};
   bool has_crf = false;
+  PreviewFn on_preview;
 };
 
 struct SizeSpec { bool is_wh = false; double mp = 0.0; std::string mp_text; int w = 0, h = 0; };

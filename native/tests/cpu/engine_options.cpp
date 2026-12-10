@@ -798,6 +798,10 @@ int main() {
         expect_rejected(bad_lora, "lora");
 
       const model::Options def_vvae = parse({});
+      require(def_vvae.refmod_present == model::RefModPresent::auto_, "refmod-present defaults to auto");
+      require(parse({"refmod-present=on"}).refmod_present == model::RefModPresent::on, "refmod-present=on");
+      require(parse({"refmod-present=off"}).refmod_present == model::RefModPresent::off, "refmod-present=off");
+      expect_rejected("refmod-present=bogus", "refmod-present");
       require(!def_vvae.has_explicit_video_vae, "default options leave has_explicit_video_vae false");
       const model::Options exp_vvae = parse({"video-vae=custom_vae.safetensors"});
       require(exp_vvae.has_explicit_video_vae && exp_vvae.video_vae == "custom_vae.safetensors",

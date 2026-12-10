@@ -30,6 +30,8 @@ inline constexpr std::string_view k_vae_int8_file = "minimax_h3_video_vae_int8_c
 inline constexpr std::string_view k_ostris_image_vae_file = "ostris_h3_image_vae_fp16.safetensors";
 inline constexpr std::string_view k_minimax_image_vae_file = "minimax_h3_image_vae_fp16.safetensors";
 
+enum class RefModPresent : std::uint8_t { auto_, on, off };
+
 struct Options : engine::Options {
   Options() {
     text_encoder = k_text_int8_file;
@@ -41,6 +43,7 @@ struct Options : engine::Options {
   std::filesystem::path image_vae = "auto";
   std::filesystem::path audio_vae = "minimax_h3_audio_vae_fp32.safetensors";
   std::vector<refmod::Spec> refmods;
+  RefModPresent refmod_present = RefModPresent::auto_;
   bool is_vae_encode_int8 = true;
   vae::DecodePrecision vae_decode_precision = vae::DecodePrecision::int8;
   text_encoder::WeightPrecision text_precision = text_encoder::WeightPrecision::int8;

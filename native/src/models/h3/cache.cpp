@@ -140,7 +140,8 @@ std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
       if (audios_in[i].pcm != nullptr && g.standalone_audios[i].cut > 0) ++sa_count;
   const std::uint8_t use_gazes = pk.use_gazes ? 1 : 0;
   const std::uint8_t capture_sal = pk.capture_saliency ? 1 : 0;
-  pr.update_val(sa_count).update_val(pk.prompt_frames).update_val(use_gazes).update_val(capture_sal);
+  pr.update_val(sa_count).update_val(pk.prompt_frames).update_val(use_gazes).update_val(capture_sal)
+    .update_val(pk.refmod_present_digest);
   if (g.is_remake) pr.update_val(pics.size() + std::size_t(g.visual_refmod_count));
   else pr.update_val(wanted[sheet]).update_val(wanted[guide]).update_val(wanted[keyframes]);
   wanted[prompt] = pr.digest();

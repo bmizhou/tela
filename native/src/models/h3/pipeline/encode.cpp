@@ -10,6 +10,7 @@
 #include "models/h3/refmod.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <format>
@@ -34,7 +35,34 @@ struct EncodeContext {
   int prompt_frames = 0;
   bool capture_saliency = false;
   std::string_view picture_label;
+  const engine::PresentedRefMods* presented_refmods = nullptr;
 };
+
+bool has_reference_tag(const char* prompt) noexcept {
+  if (!prompt) return false;
+  const std::string_view sv(prompt);
+  constexpr std::string_view k_prefixes[] = {"<Picture", "<Video", "<Audio"};
+  for (std::string_view pfx : k_prefixes) {
+    std::size_t pos = 0;
+    while ((pos = sv.find(pfx, pos)) != std::string_view::npos) {
+      std::size_t i = pos + pfx.size();
+      std::size_t spaces = 0;
+      while (i < sv.size() && std::isspace(static_cast<unsigned char>(sv[i]))) { ++i; ++spaces; }
+      std::size_t digits = 0;
+      while (i < sv.size() && std::isdigit(static_cast<unsigned char>(sv[i]))) { ++i; ++digits; }
+      if (spaces > 0 && digits > 0 && i < sv.size() && sv[i] == '>') return true;
+      pos += pfx.size();
+    }
+  }
+  return false;
+}
+
+bool should_present_refmods(const model::Options& opts, const engine::Geometry& g,
+                            std::span<const engine::RefModBlock> refmods, const char* prompt) noexcept {
+  if (refmods.empty() || g.is_remake || opts.refmod_present == model::RefModPresent::off) return false;
+  if (opts.refmod_present == model::RefModPresent::on) return true;
+  return has_reference_tag(prompt);
+}
 
 bool host_ram_tight_for(std::size_t next_stage_bytes) noexcept {
   const os::HostMemInfo mem = os::host_mem_info();
@@ -211,7 +239,8 @@ engine::Encoders make_encoders(const model::Options& opts, model::Model& model, 
         if (ctx.prompt_frames > 0)
           for (engine::GuideGeometry& gg : pg.guides) gg.frames = std::min(gg.frames, ctx.prompt_frames);
         return codecs.encode_prompt(in, pg, model.arena, ctx.stream, opts.is_cache, ctx.gazes,
-                                    ctx.capture_saliency, ctx.picture_label, ctx.keyframes);
+                                    ctx.capture_saliency, ctx.picture_label, ctx.keyframes, -1,
+                                    ctx.presented_refmods);
       },
       .sheets = [&model, &codecs, ctx](const h3_inputs& in, const engine::Geometry& g) {
         return codecs.encode_sheets(in, g, model.arena, ctx.stream);
@@ -239,7 +268,7 @@ engine::Prompt prompt_for_window(const model::Options& opts, model::Model& model
   ensure_vram(model, opts.device, opts.vram_budget_bytes, ctx.stream,
               codecs.encode_scratch_bytes(g, true, false, false, false, false), std::size_t(512) << 20);
   return codecs.encode_prompt(in, g, model.arena, ctx.stream, opts.is_cache, ctx.gazes, false, ctx.picture_label,
-                              ctx.keyframes, window_index);
+                              ctx.keyframes, window_index, ctx.presented_refmods);
 }
 
 ConditioningResult run_conditioning(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
@@ -265,11 +294,13 @@ ConditioningResult run_conditioning(const model::Options& opts, model::Model& mo
       .capture_saliency = prompt_frames == 0 && opts.codec_opsd.mode == engine::RefTokensMode::pcrg,
       .picture_label = model.weights.has_audio ? model::prompt_format::k_video_picture_label
                                                : model::prompt_format::k_image_picture_label,
+      .presented_refmods = s.presented_refmods.empty() ? nullptr : &s.presented_refmods,
   };
   const engine::Encoders encoders = make_encoders(opts, model, codecs, ctx);
   const engine::Cache::Result encoded =
       cache.refresh(s.eff, s.geometry, !opts.is_cache, ctx.keyframes,
-                    {ctx.prompt_frames, ctx.gazes != nullptr, ctx.capture_saliency}, &encoders);
+                    {ctx.prompt_frames, ctx.gazes != nullptr, ctx.capture_saliency, s.presented_refmods.digest},
+                    &encoders);
   out.encode_ms = since_ms(mark), out.is_cache_hit = encoded.is_hit;
   if (s.relay.fn) {
     s.relay.base.encode_ms = out.encode_ms;
@@ -326,6 +357,7 @@ std::vector<engine::Prompt> window_prompts(const model::Options& opts, model::Mo
       .capture_saliency = false,
       .picture_label = model.weights.has_audio ? model::prompt_format::k_video_picture_label
                                                : model::prompt_format::k_image_picture_label,
+      .presented_refmods = s.presented_refmods.empty() ? nullptr : &s.presented_refmods,
   };
   const auto sp_t0 = Clock::now();
   win_prompts.reserve(s.wplan.windows.size());
@@ -523,6 +555,10 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
 
 void run_conditioning_and_pack(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                engine::Cache& cache, cudaStream_t stream, RenderState& s, engine::RenderResult& out) {
+  const bool present_refmods = should_present_refmods(opts, s.geometry, s.refmod_blocks, s.eff.prompt);
+  const bool need_refmod_video_dec =
+      present_refmods && std::any_of(s.refmod_blocks.begin(), s.refmod_blocks.end(),
+                                     [](const engine::RefModBlock& b) { return b.kind != refmod::Kind::audio; });
   const bool need_video_enc = !s.geometry.sheets.empty() || s.geometry.has_guides() || s.geometry.has_keyframes() ||
                               (s.canvas.active && s.canvas.encoded.latent.empty());
   const bool use_dwd = !opts.dwd_adapter.empty();
@@ -530,9 +566,22 @@ void run_conditioning_and_pack(const model::Options& opts, model::Model& model, 
   const bool need_audio = s.geometry.has_any_audio() ||
                           (s.eff_pack.needs_audio_decode() && s.geometry.audio_t > 0) ||
                           (s.geometry.is_remake && s.geometry.audio_t > 0 && s.geometry.target_audio_samples > 0);
-  codecs.check_required(need_video_enc, !use_dwd && !need_image_dec, need_image_dec, need_audio);
+  codecs.check_required(need_video_enc, (!use_dwd && !need_image_dec) || need_refmod_video_dec, need_image_dec,
+                        need_audio);
 
   ScopeGuard finish_codecs{[&] { codecs.finish_encode(); }};
+  if (present_refmods) {
+    if (need_refmod_video_dec) {
+      ensure_vram(model, opts.device, opts.vram_budget_bytes, stream, std::size_t(1536) << 20,
+                  std::size_t(512) << 20, "refmod_present");
+    }
+    const auto rm_t0 = Clock::now();
+    s.presented_refmods = codecs.present_refmods(s.refmod_blocks, model.arena, stream);
+    log("refmod", std::format("present visuals={} audios={} ms={:.1f}", s.presented_refmods.visuals.size(),
+                              s.presented_refmods.audio_count, since_ms(rm_t0)));
+  } else {
+    s.presented_refmods = {};
+  }
   const bool text_is_w4 = opts.text_precision == text_encoder::WeightPrecision::int4 ||
                           opts.text_precision == text_encoder::WeightPrecision::w4a8 ||
                           text_encoder::is_nvfp4_precision(opts.text_precision);

@@ -95,6 +95,17 @@ struct RefModBlock {
   int t = 1, h = 0, w = 0;
   std::vector<float> latent;
 };
+struct RefModVision {
+  refmod::Kind kind = refmod::Kind::image;
+  int width = 0, height = 0, frame_count = 0;
+  std::vector<std::uint8_t> rgb;
+};
+struct PresentedRefMods {
+  std::vector<RefModVision> visuals;
+  int audio_count = 0;
+  std::uint64_t digest = 0;
+  bool empty() const noexcept { return visuals.empty() && audio_count == 0; }
+};
 struct Encoded {
   Prompt prompt;
   Prompt prompt_neg;
@@ -322,7 +333,9 @@ class Codecs {
   Prompt encode_prompt(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream,
                        bool use_prefix_cache = true, const GazeSet* gazes = nullptr, bool capture_saliency = false,
                        std::string_view picture_label = "<Picture %d>: ",
-                       const KeyframeInputs* keyframes = nullptr, int window_index = -1);
+                       const KeyframeInputs* keyframes = nullptr, int window_index = -1,
+                       const PresentedRefMods* presented_refmods = nullptr);
+  PresentedRefMods present_refmods(std::span<const RefModBlock> refmods, Arena& arena, cudaStream_t stream) const;
   std::vector<Sheet> encode_sheets(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
   std::vector<Keyframe> encode_keyframes(const KeyframeInputs& keyframes, const Geometry& geometry, Arena& arena,
                                          cudaStream_t stream);

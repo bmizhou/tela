@@ -252,6 +252,13 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     set_path(options.audio_vae, key, value);
   } else if (key == "refmod") {
     apply_refmod(options, value, state);
+  } else if (key == "refmod-present") {
+    const std::string low = ascii_lower(trim(value));
+    if (low == "auto") options.refmod_present = RefModPresent::auto_;
+    else if (low == "on" || low == "true" || low == "1" || low == "yes") options.refmod_present = RefModPresent::on;
+    else if (low == "off" || low == "false" || low == "0" || low == "no" || low == "none")
+      options.refmod_present = RefModPresent::off;
+    else fail(key, value, "wanted auto, on, or off");
   } else if (key == "dwd-adapter") {
     set_opt_path(options.dwd_adapter, key, value);
   } else if (key == "plato-key") {
@@ -428,6 +435,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"image-vae", K::model_asset, H::deny, R::none, "vae"},
       {"audio-vae", K::model_asset, H::deny, R::none, "vae"},
       {"refmod", K::model_asset, H::bare_model_id, R::none, "refmods", true},
+      {"refmod-present", K::text, H::allow},
       {"dwd-adapter", K::model_asset, H::deny, R::none, "diffusion_models"},
       {"plato-key", K::model_asset, H::deny, R::none, "plato_keys"},
       {"window-frames", K::integer, H::allow},

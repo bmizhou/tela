@@ -359,6 +359,7 @@ int main() {
       const engine::PromptCacheKey states[] = {
           {13, false, false}, {0, false, false}, {0, true, false}, {0, false, true},
           {0, true, true},    {21, false, false}, {13, true, false}, {13, false, true},
+          {0, false, false, 0x1234ull},
       };
       int want_prompts = 0;
       for (const engine::PromptCacheKey& st : states) {

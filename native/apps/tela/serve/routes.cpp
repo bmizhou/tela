@@ -46,6 +46,7 @@ namespace {
 namespace fs = std::filesystem;
 using serve_detail::ArtifactFile;
 using serve_detail::Clock;
+using serve_detail::PreviewLookup;
 using serve_detail::VideoRecord;
 using serve_detail::openai_error;
 using serve_detail::send_json;
@@ -562,7 +563,7 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
   rec->size_label = !rec->spec.size.empty() ? rec->spec.size
                                             : (rec->spec.width > 0 ? std::to_string(rec->spec.width) + "x" + std::to_string(rec->spec.height) : std::string{});
   rec->created_at = unix_now();
-  rec->output_path = s.work_dir / (rec->id + ".mp4");
+  rec->output_path = rec->spec.out.empty() ? (s.work_dir / (rec->id + ".mp4")) : fs::path(rec->spec.out);
   rec->spec.out = rec->output_path.string();
 
   const auto reply = s.enqueue_video(rec);
@@ -627,9 +628,11 @@ void handle_legacy_render(serve_detail::ServerCore& s, const httplib::Request& r
 std::optional<std::string> allowed_methods_for(const serve_detail::ServerCore& s, std::string_view p) {
   if (p == "/livez" || p == "/readyz" || p == "/health" || p == "/metrics" || p == "/v1/models" ||
       p.starts_with("/v1/models/") || (p.starts_with("/v1/images/") && p.ends_with("/content")) ||
-      (p.starts_with("/v1/videos/") && (p.ends_with("/content") || p.ends_with("/events"))))
+      (p.starts_with("/v1/videos/") &&
+       (p.ends_with("/content") || p.ends_with("/events") || p.ends_with("/preview"))))
     return "GET";
-  if (p == "/free" || (p == "/render" && s.backend.allow_legacy_render) || p == "/v1/images/generations" || p == "/v1/images/edits")
+  if (p == "/free" || (p == "/render" && s.backend.allow_legacy_render) || p == "/v1/images/generations" ||
+      p == "/v1/images/edits" || (p.starts_with("/v1/videos/") && p.ends_with("/cancel")))
     return "POST";
   if (p == "/v1/videos") return "GET, POST";
   if (p.starts_with("/v1/videos/")) return "GET, DELETE";
@@ -713,6 +716,29 @@ void serve_detail::ServerCore::register_routes() {
         }
         return;
       }
+      if (p.size() > 19 && p.starts_with("/v1/videos/") && p.ends_with("/preview")) {
+        const std::string id(std::string_view(p).substr(11, p.size() - 19));
+        auto lookup = get_video_preview(id);
+        switch (lookup.status) {
+          case PreviewLookup::Status::ok:
+            res.set_header("Cache-Control", "no-store");
+            res.set_header("X-Preview-Seq", std::to_string(lookup.seq));
+            res.set_header("X-Preview-Step", std::to_string(lookup.step));
+            res.set_header("X-Preview-Steps", std::to_string(lookup.steps));
+            res.set_header("X-Preview-Width", std::to_string(lookup.width));
+            res.set_header("X-Preview-Height", std::to_string(lookup.height));
+            res.set_content(reinterpret_cast<const char*>(lookup.png.data()), lookup.png.size(), "image/png");
+            res.status = 200;
+            break;
+          case PreviewLookup::Status::not_found:
+            send_json(res, 404, openai_error(404, "video job not found: " + id, "id"));
+            break;
+          case PreviewLookup::Status::not_ready:
+            send_json(res, 409, openai_error(409, "video job preview is not available yet", "id"));
+            break;
+        }
+        return;
+      }
       if (p.size() > 18 && p.starts_with("/v1/videos/") && p.ends_with("/events")) {
         handle_video_events(res, std::string_view(p).substr(11, p.size() - 18));
         return;
@@ -738,6 +764,12 @@ void serve_detail::ServerCore::register_routes() {
       if (p == "/v1/images/generations") { handle_image(*this, req, res, false); return; }
       if (p == "/v1/images/edits") { handle_image(*this, req, res, true); return; }
       if (p == "/v1/videos") { handle_video_create(*this, req, res); return; }
+      if (p.size() > 18 && p.starts_with("/v1/videos/") && p.ends_with("/cancel")) {
+        const std::string id(std::string_view(p).substr(11, p.size() - 18));
+        if (const auto body = cancel_video(id)) send_json(res, 200, *body);
+        else send_json(res, 404, openai_error(404, "video job not found: " + id, "id"));
+        return;
+      }
       if (p == "/render") { handle_legacy_render(*this, req, res); return; }
       send_not_found_or_405(*this, res, "POST", p);
     });

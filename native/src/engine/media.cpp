@@ -457,7 +457,8 @@ void push_be32(std::vector<std::uint8_t>& out, std::uint32_t v) {
   out.push_back(static_cast<std::uint8_t>(v & 0xFFu));
 }
 
-void write_png_fast(const std::uint8_t* rgb, int width, int height, const fs::path& path) {
+std::vector<std::uint8_t> encode_png_bytes(const std::uint8_t* rgb, int width, int height) {
+  if (!rgb || width <= 0 || height <= 0) fail("encode_png: invalid RGB buffer");
   const std::size_t raw_bytes = std::size_t(height) * (1 + std::size_t(width) * 3);
   const int hw = std::max(1, int(std::thread::hardware_concurrency()));
   const int stripes = raw_bytes >= (std::size_t(256) << 10) ? std::min({hw, 8, height}) : 1;
@@ -512,7 +513,11 @@ void write_png_fast(const std::uint8_t* rgb, int width, int height, const fs::pa
 
   static constexpr std::uint8_t k_iend[12] = {0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82};
   png.insert(png.end(), k_iend, k_iend + 12);
+  return png;
+}
 
+void write_png_fast(const std::uint8_t* rgb, int width, int height, const fs::path& path) {
+  const std::vector<std::uint8_t> png = encode_png_bytes(rgb, width, height);
   std::FILE* fp = os::open_file_write(path);
   const bool ok = fp != nullptr && std::fwrite(png.data(), 1, png.size(), fp) == png.size();
   const bool closed = fp == nullptr || std::fclose(fp) == 0;
@@ -640,6 +645,10 @@ void write_clip(const h3_outputs& out, const fs::path& mp4, const VideoEncodeOpt
     throw;
   }
   if (is_sound) fs::remove(sound);
+}
+
+std::vector<std::uint8_t> encode_png(const std::uint8_t* rgb, int width, int height) {
+  return encode_png_bytes(rgb, width, height);
 }
 
 void write_image(const h3_outputs& out, const fs::path& image) {

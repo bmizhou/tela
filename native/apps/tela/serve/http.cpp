@@ -1,7 +1,9 @@
 #include "serve/internal.h"
 
+#include "core/check.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
+#include "preview.h"
 #include "serve/auth.h"
 
 #include <cuda_runtime.h>
@@ -11,6 +13,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <locale>
 #include <memory>
@@ -83,12 +86,69 @@ struct ServerState {
 
 struct RelayCtx {
   const ProgressFn* on_progress = nullptr;
+  const PreviewFn* on_preview = nullptr;
   int last_pct = 0;
 };
 
+void emit_step_preview(const PreviewFn& on_preview, const h3_progress_event& ev) {
+  if (!on_preview) return;
+  try {
+    if (ev.decoded_rgb && ev.decoded_w > 0 && ev.decoded_h > 0) {
+      int out_w = ev.decoded_w, out_h = ev.decoded_h;
+      const int max_dim = std::max(out_w, out_h);
+      if (max_dim > 640) {
+        out_w = std::max(1, (out_w * 640) / max_dim);
+        out_h = std::max(1, (out_h * 640) / max_dim);
+        std::vector<std::uint8_t> scaled(std::size_t(out_w) * out_h * 3);
+        resize_rgb(ev.decoded_rgb, ev.decoded_w, ev.decoded_h, scaled.data(), out_w, out_h);
+        on_preview(engine::encode_png(scaled.data(), out_w, out_h), out_w, out_h, ev.step + 1, ev.steps);
+      } else {
+        on_preview(engine::encode_png(ev.decoded_rgb, out_w, out_h), out_w, out_h, ev.step + 1, ev.steps);
+      }
+      return;
+    }
+    const bool is_24ch = (ev.latent_channels == 0 || ev.latent_channels == 24);
+    if (is_24ch && ev.denoised && ev.video_t > 0 && ev.video_h > 0 && ev.video_w > 0) {
+      const int kf = ev.video_t / 2;
+      const std::size_t hw = std::size_t(ev.video_h) * std::size_t(ev.video_w);
+      std::vector<float> z0(24u * hw);
+      if (ev.is_device) {
+        const std::size_t hw_bytes = hw * sizeof(float);
+        auto stream = static_cast<cudaStream_t>(ev.cuda_stream);
+        CUDA_CHECK(cudaMemcpy2DAsync(z0.data(), hw_bytes, ev.denoised + std::size_t(kf) * hw,
+                                     std::size_t(ev.video_t) * hw_bytes, hw_bytes, 24, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+      } else {
+        const std::size_t stride = std::size_t(ev.video_t) * hw;
+        for (int c = 0; c < 24; ++c)
+          std::memcpy(z0.data() + std::size_t(c) * hw, ev.denoised + std::size_t(c) * stride + std::size_t(kf) * hw,
+                      hw * sizeof(float));
+      }
+      std::vector<std::uint8_t> raw_rgb(hw * 3);
+      project_latent_rgb(z0.data(), ev.video_h, ev.video_w, raw_rgb.data());
+      const int max_dim = std::max(ev.video_w, ev.video_h);
+      const int scale = std::max(1, std::min(16, 480 / std::max(1, max_dim)));
+      const int out_w = ev.video_w * scale, out_h = ev.video_h * scale;
+      if (scale > 1) {
+        std::vector<std::uint8_t> scaled(std::size_t(out_w) * out_h * 3);
+        resize_rgb(raw_rgb.data(), ev.video_w, ev.video_h, scaled.data(), out_w, out_h);
+        on_preview(engine::encode_png(scaled.data(), out_w, out_h), out_w, out_h, ev.step + 1, ev.steps);
+      } else {
+        on_preview(engine::encode_png(raw_rgb.data(), out_w, out_h), out_w, out_h, ev.step + 1, ev.steps);
+      }
+    }
+  } catch (...) {
+  }
+}
+
 void relay_progress(void* raw, const h3_progress_event* ev) {
   auto* ctx = static_cast<RelayCtx*>(raw);
-  if (!ctx || !ev || !ctx->on_progress || !*ctx->on_progress) return;
+  if (!ctx || !ev) return;
+  if (ctx->on_preview && *ctx->on_preview &&
+      (ev->stage == H3_STAGE_STEP_X0 || ev->stage == H3_STAGE_DECODE_DONE)) {
+    emit_step_preview(*ctx->on_preview, *ev);
+  }
+  if (!ctx->on_progress || !*ctx->on_progress) return;
   int pct = ctx->last_pct;
   switch (ev->stage) {
     case H3_STAGE_ENCODE_START: pct = 5; break;
@@ -151,8 +211,8 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   const h3_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, job.prompt,
                                         job.width, job.height, job.frames, job.seed ? job.seed : random_seed(),
                                         job.prompt_neg, job.cfg);
-  RelayCtx rctx{on_progress ? &on_progress : nullptr, 0};
-  if (on_progress) h3_set_progress(st.engine, &relay_progress, &rctx);
+  RelayCtx rctx{on_progress ? &on_progress : nullptr, job.on_preview ? &job.on_preview : nullptr, 0};
+  if (on_progress || job.on_preview) h3_set_progress(st.engine, &relay_progress, &rctx);
   struct Detach { h3_engine* eng; ~Detach() { h3_set_progress(eng, nullptr, nullptr); } } detach{st.engine};
 
   h3_outputs out{};

@@ -50,6 +50,7 @@ Pcm read_pcm(const std::filesystem::path& file);
 
 void write_clip(const h3_outputs& outputs, const std::filesystem::path& mp4,
                 const VideoEncodeOptions& encode = {}, double fps = 24.0);
+std::vector<std::uint8_t> encode_png(const std::uint8_t* rgb, int width, int height);
 void write_image(const h3_outputs& outputs, const std::filesystem::path& image);
 void concat_clips(std::span<const std::filesystem::path> inputs, const std::filesystem::path& mp4,
                   const VideoEncodeOptions& encode = {});

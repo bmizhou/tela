@@ -6,6 +6,7 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/perf.h"
+#include "core/sha256.h"
 #include "models/common/blob_store.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "models/h3/audio_vae.h"
@@ -596,9 +597,102 @@ GazeSet Codecs::gaze(const h3_inputs& in, const Geometry& g, const CodecOpsdSett
   return out;
 }
 
+PresentedRefMods Codecs::present_refmods(std::span<const RefModBlock> refmods, Arena& arena, cudaStream_t stream) const {
+  PresentedRefMods out;
+  if (refmods.empty()) return out;
+
+  bool has_visual = false;
+  for (const RefModBlock& rm : refmods) {
+    if (rm.kind == refmod::Kind::audio) ++out.audio_count;
+    else has_visual = true;
+  }
+
+  Sha256 h;
+  h.update_val(out.audio_count).update_val(refmods.size());
+  for (const RefModBlock& rm : refmods) {
+    h.update_val(static_cast<std::uint8_t>(rm.kind)).update_val(rm.t).update_val(rm.h).update_val(rm.w);
+    h.update_val(rm.latent.size());
+    if (!rm.latent.empty()) h.update(rm.latent.data(), rm.latent.size() * sizeof(float));
+  }
+  const auto dig = h.digest();
+  std::memcpy(&out.digest, dig.data(), sizeof(out.digest));
+  if (out.digest == 0) out.digest = 1;
+
+  if (!has_visual) return out;
+
+  impl_->release_text_scratch();
+  impl_->release_transient_video_enc();
+  vae::Decoder& dec_vid = impl_->ensure_video_dec();
+  for (const RefModBlock& rm : refmods) {
+    if (rm.kind == refmod::Kind::audio) continue;
+    ensure_arena(arena, dec_vid.scratch_bytes(rm.t, rm.h, rm.w));
+    std::vector<std::uint8_t> pixels =
+        dec_vid.decode(rm.latent.data(), rm.t, rm.h, rm.w, arena.at(0), arena.capacity(), stream);
+    const int px_w = rm.w * 16, px_h = rm.h * 16;
+    const int nframes = vae::Decoder::output_frames(rm.t);
+    if (rm.kind == refmod::Kind::image) {
+      const std::size_t fbytes = std::size_t(px_w) * px_h * 3;
+      if (pixels.size() < fbytes) throw std::runtime_error("present_refmods: decoded image frame buffer too small");
+      constexpr double k_max_sheet_px = 0.92 * 1024.0 * 1024.0;
+      const double cur_px = double(px_w) * px_h;
+      RefModVision rv;
+      rv.kind = refmod::Kind::image;
+      rv.frame_count = 1;
+      if (cur_px > k_max_sheet_px) {
+        const double sc = std::sqrt(k_max_sheet_px / cur_px);
+        auto round32 = [](double v) { return std::max(32, int(std::nearbyint(v / 32.0)) * 32); };
+        rv.width = round32(px_w * sc);
+        rv.height = round32(px_h * sc);
+        rv.rgb = vae::fit_sheet(pixels.data(), px_w, px_h, rv.width, rv.height);
+      } else {
+        rv.width = px_w;
+        rv.height = px_h;
+        pixels.resize(fbytes);
+        rv.rgb = std::move(pixels);
+      }
+      out.visuals.push_back(std::move(rv));
+    } else {
+      const std::size_t raw_fbytes = std::size_t(px_w) * px_h * 3;
+      std::vector<std::uint8_t> sampled;
+      int sampled_count = 0;
+      sampled.reserve(std::size_t((nframes + 11) / 12) * raw_fbytes);
+      for (int f = 0; f < nframes; f += 12, ++sampled_count) {
+        const std::uint8_t* src = pixels.data() + std::size_t(f) * raw_fbytes;
+        sampled.insert(sampled.end(), src, src + raw_fbytes);
+      }
+      constexpr double k_max_vid_px = 0.23 * 1024.0 * 1024.0;
+      const double cur_px = double(px_w) * px_h;
+      RefModVision rv;
+      rv.kind = refmod::Kind::video;
+      rv.frame_count = sampled_count;
+      if (cur_px > k_max_vid_px) {
+        const double sc = std::sqrt(k_max_vid_px / cur_px);
+        auto round32 = [](double v) { return std::max(32, int(std::nearbyint(v / 32.0)) * 32); };
+        rv.width = round32(px_w * sc);
+        rv.height = round32(px_h * sc);
+        rv.rgb = vae::fit_frames(sampled.data(), sampled_count, px_w, px_h, rv.width, rv.height);
+      } else {
+        rv.width = px_w;
+        rv.height = px_h;
+        rv.rgb = std::move(sampled);
+      }
+      out.visuals.push_back(std::move(rv));
+    }
+  }
+  arena.release();
+  if (!impl_->can_keep_resident()) {
+    std::lock_guard<std::mutex> lock(impl_->state_mu);
+    impl_->video_dec.reset();
+  } else {
+    dec_vid.release_gpu();
+  }
+  return out;
+}
+
 Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& arena, cudaStream_t stream,
                              bool use_prefix_cache, const GazeSet* gazes, bool capture_saliency,
-                             std::string_view picture_label, const KeyframeInputs* keyframes, int window_index) {
+                             std::string_view picture_label, const KeyframeInputs* keyframes, int window_index,
+                             const PresentedRefMods* presented_refmods) {
 
   const std::vector<h3_picture> pics = checked_sheets(in, g, "encode_prompt");
   const std::vector<h3_video> guides = checked_guides(in, g, "encode_prompt");
@@ -628,15 +722,30 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
       return Prompt{std::move(batch.prompts[0].states), std::move(batch.prompts[0].tags)};
     });
   }
+  const int rm_audio_count = presented_refmods ? presented_refmods->audio_count : 0;
+  int rm_pic_count = 0, rm_vid_count = 0;
+  if (presented_refmods) {
+    for (const RefModVision& rv : presented_refmods->visuals) {
+      if (rv.kind == refmod::Kind::image) ++rm_pic_count;
+      else if (rv.kind == refmod::Kind::video) ++rm_vid_count;
+    }
+  }
   std::vector<Impl::PrefixSheet> fitted;
-  fitted.reserve(pics.size() + (g.has_first_frame ? 1 : 0) + (g.has_last_frame ? 1 : 0));
+  fitted.reserve(std::size_t(rm_pic_count) + pics.size() + (g.has_first_frame ? 1 : 0) + (g.has_last_frame ? 1 : 0));
+  if (presented_refmods) {
+    int rm_pic_idx = 0;
+    for (const RefModVision& rv : presented_refmods->visuals) {
+      if (rv.kind == refmod::Kind::image) fitted.push_back({rv.width, rv.height, ++rm_pic_idx, rv.rgb});
+    }
+  }
   for (std::size_t i = 0; i < pics.size(); ++i) {
     if (!window_scope_includes(g.sheets[i].window_mask, window_index)) continue;
     const int qw = g.sheets[i].vision_width > 0 ? g.sheets[i].vision_width : g.sheets[i].width;
     const int qh = g.sheets[i].vision_height > 0 ? g.sheets[i].vision_height : g.sheets[i].height;
-    fitted.push_back({qw, qh, int(i) + 1, vae::fit_sheet(pics[i].rgb, pics[i].width, pics[i].height, qw, qh)});
+    fitted.push_back(
+        {qw, qh, rm_pic_count + int(i) + 1, vae::fit_sheet(pics[i].rgb, pics[i].width, pics[i].height, qw, qh)});
   }
-  int next_label = int(pics.size()) + 1;
+  int next_label = rm_pic_count + int(pics.size()) + 1;
   if (g.has_first_frame) {
     if (!keyframes || !keyframes->first.rgb) throw std::runtime_error("encode_prompt: first_frame pixels missing");
     fitted.push_back({g.width, g.height, next_label++,
@@ -655,9 +764,30 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
   for (std::size_t i = 0; i < sa_in.size(); ++i)
     if (sa_in[i].pcm != nullptr && g.standalone_audios[i].cut > 0) ++clip.standalone_audio_count;
   clip.capture_saliency = capture_saliency;
-  clip.videos.reserve(guides.size());
+  clip.videos.reserve(std::size_t(rm_audio_count) + std::size_t(rm_vid_count) + guides.size());
 
-  int global_audio_idx = 0;
+  for (int a = 0; a < rm_audio_count; ++a) {
+    text_encoder::Video rm_aud;
+    rm_aud.has_soundtrack = true;
+    rm_aud.audio_label_index = a + 1;
+    clip.videos.push_back(std::move(rm_aud));
+  }
+  if (presented_refmods) {
+    int rm_vid_idx = 0;
+    for (const RefModVision& rv : presented_refmods->visuals) {
+      if (rv.kind != refmod::Kind::video) continue;
+      text_encoder::Video rm_vid;
+      rm_vid.has_soundtrack = false;
+      rm_vid.label_index = ++rm_vid_idx;
+      const std::size_t fbytes = std::size_t(rv.height) * rv.width * 3;
+      rm_vid.frames.reserve(rv.frame_count);
+      for (int f = 0; f < rv.frame_count; ++f)
+        rm_vid.frames.push_back({rv.rgb.data() + std::size_t(f) * fbytes, rv.height, rv.width, {}});
+      clip.videos.push_back(std::move(rm_vid));
+    }
+  }
+
+  int global_audio_idx = rm_audio_count;
   for (std::size_t gi = 0; gi < guides.size(); ++gi) {
     const h3_video& v = guides[gi];
     const GuideGeometry& gg = g.guides[gi];
@@ -678,7 +808,7 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
     }
     text_encoder::Video video;
     video.has_soundtrack = has_soundtrack;
-    video.label_index = int(gi) + 1;
+    video.label_index = rm_vid_count + int(gi) + 1;
     video.audio_label_index = guide_audio_idx;
     if (sampled_count > 0) {
       const std::size_t fit_frame_bytes = std::size_t(gg.height) * gg.width * 3;
@@ -697,7 +827,7 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
   if (gazes) {
     cur_vkeep.reserve(fitted.size());
     for (const Impl::PrefixSheet& fs : fitted) {
-      const int src = fs.label_index - 1;
+      const int src = fs.label_index - 1 - rm_pic_count;
       if (src >= 0 && std::size_t(src) < gazes->sheets.size())
         cur_vkeep.push_back(sheet_vlm_keep(gazes->sheets[src], fs.height / 32, fs.width / 32));
       else
@@ -741,7 +871,9 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
       out.attn_l40 = std::move(batch.prompts[0].attn_l40);
       out.vision_rows = std::move(batch.prompts[0].vision_rows);
       out.sheet_vision_count = batch.prompts[0].sheet_vision_count;
-      out.guide_blocks = (clip.videos.size() == 1) ? int((clip.videos[0].frames.size() + 1) / 2) : 0;
+      out.guide_blocks = (rm_vid_count == 0 && rm_audio_count == 0 && clip.videos.size() == 1)
+                             ? int((clip.videos[0].frames.size() + 1) / 2)
+                             : 0;
     }
     return out;
   });

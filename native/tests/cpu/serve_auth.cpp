@@ -274,9 +274,10 @@ void test_live_http_auth() {
   for (const char* path : {"/v1/models", "/v1/videos", "/v1/nope"}) {
     assert_401_response(cli.Get(path), std::string("unauth GET ") + path);
   }
-  for (const char* path : {"/v1/images/generations", "/v1/videos", "/free", "/render"}) {
+  for (const char* path : {"/v1/images/generations", "/v1/videos", "/v1/videos/vid_missing/cancel", "/free", "/render"}) {
     assert_401_response(cli.Post(path, "{}", "application/json"), std::string("unauth POST ") + path);
   }
+  assert_401_response(cli.Get("/v1/videos/vid_missing/preview"), "unauth GET /v1/videos/vid_missing/preview");
   assert_401_response(cli.Delete("/v1/videos/vid_missing"), "unauth DELETE /v1/videos/vid_missing");
 
   for (const char* bad : {"wrong", "", "s3cret-key-9", "s3cret-key-999", "S3cret-key-99"}) {

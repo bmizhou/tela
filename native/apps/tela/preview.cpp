@@ -181,41 +181,6 @@ PreviewGrid fit_preview_grid(int video_w, int video_h, int term_cols, int term_r
   return {rows, cols};
 }
 
-void project_latent_rgb(const float* z0, int video_h, int video_w, std::uint8_t* rgb_out) {
-  const std::size_t hw = std::size_t(video_h) * std::size_t(video_w);
-  for (std::size_t idx = 0; idx < hw; ++idx) {
-    for (int rgb = 0; rgb < 3; ++rgb) {
-      float v = k_latent_to_rgb_bias[rgb];
-      for (int c = 0; c < 24; ++c) v += k_latent_to_rgb[rgb][c] * z0[std::size_t(c) * hw + idx];
-      rgb_out[idx * 3 + rgb] = static_cast<std::uint8_t>(std::clamp(v, 0.0f, 255.0f) + 0.5f);
-    }
-  }
-}
-
-void resize_rgb(const std::uint8_t* src, int src_w, int src_h, std::uint8_t* dst, int dst_w, int dst_h) {
-  if (src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) return;
-  for (int dy = 0; dy < dst_h; ++dy) {
-    const float fy = std::clamp((float(dy) + 0.5f) * float(src_h) / float(dst_h) - 0.5f, 0.0f, float(src_h - 1));
-    const int y0 = int(std::floor(fy)), y1 = std::min(y0 + 1, src_h - 1);
-    const float wy = fy - float(y0);
-    for (int dx = 0; dx < dst_w; ++dx) {
-      const float fx = std::clamp((float(dx) + 0.5f) * float(src_w) / float(dst_w) - 0.5f, 0.0f, float(src_w - 1));
-      const int x0 = int(std::floor(fx)), x1 = std::min(x0 + 1, src_w - 1);
-      const float wx = fx - float(x0);
-      const auto* p00 = src + (std::size_t(y0) * src_w + x0) * 3;
-      const auto* p01 = src + (std::size_t(y0) * src_w + x1) * 3;
-      const auto* p10 = src + (std::size_t(y1) * src_w + x0) * 3;
-      const auto* p11 = src + (std::size_t(y1) * src_w + x1) * 3;
-      auto* out = dst + (std::size_t(dy) * dst_w + dx) * 3;
-      for (int c = 0; c < 3; ++c) {
-        const float top = float(p00[c]) * (1.0f - wx) + float(p01[c]) * wx;
-        const float bot = float(p10[c]) * (1.0f - wx) + float(p11[c]) * wx;
-        out[c] = static_cast<std::uint8_t>(std::clamp(top * (1.0f - wy) + bot * wy, 0.0f, 255.0f) + 0.5f);
-      }
-    }
-  }
-}
-
 void downsample_rgb_box(const std::uint8_t* src, int src_w, int src_h, std::uint8_t* dst, int dst_w, int dst_h) {
   if (!src || !dst || src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) return;
   if (src_w < dst_w || src_h < dst_h) { resize_rgb(src, src_w, src_h, dst, dst_w, dst_h); return; }
