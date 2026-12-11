@@ -3,6 +3,7 @@
 #include "core/arena.h"
 #include "core/heap.h"
 #include "core/ring.h"
+#include "engine/options.h"
 #include "gpu/profile.h"
 #include "kernels/linear/linear.h"
 #include "kernels/norm/norm.h"
@@ -18,6 +19,7 @@
 #include <cuda_runtime.h>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -34,6 +36,7 @@ namespace h3::model {
 inline constexpr plan::ModelDims k_plan_dims{block_count, heads, head_dim, hidden};
 
 struct DitGraphCache;
+struct ControlNet;
 namespace hessian { class Capture; struct LayerSpec; }
 
 struct Request {
@@ -65,7 +68,10 @@ struct Request {
   bool diff_diffusion = false;
   int min_timesteps = 0, min_ranges = 0;
   bool force_row_mod = false, force_video_head_t = false;
+  int stop_after_step = 0;
   std::vector<layout::Layout> extra_layouts;
+  std::vector<float> control_latent;
+  engine::ControlSchedule control;
 
   bool use_no_kf_layout(float sigma) const noexcept {
     return layout_no_kf.rows > 0 && keyframe_until > 0.f && sigma < keyframe_until;
@@ -194,7 +200,7 @@ struct Buffers {
   int qkv_cfg_branch = 0;
   float* qkv_stats = nullptr;
   float* qkv_v_peak_next = nullptr;
-  std::array<bool, block_count * 2> qkv_stats_valid{};
+  std::array<bool, (block_count + max_control_blocks) * 2> qkv_stats_valid{};
   float* step_curve = nullptr;
   norm::Range* step_ranges = nullptr;
   int step_ranges_cap = 0;
@@ -204,6 +210,8 @@ struct Buffers {
   std::int32_t* video_head_t = nullptr;
   int video_head_stride = 0;
   bool use_step_staging = false;
+  float* control_latent = nullptr;
+  __nv_bfloat16* control_c = nullptr;
 };
 
 struct Progress {
@@ -231,6 +239,8 @@ struct Model {
   std::unique_ptr<Pinned> refiner_pinned;
   std::unique_ptr<RefLora> ref_lora;
   std::unique_ptr<DitGraphCache> graph_cache;
+  std::atomic<std::uint64_t> heap_parks{0};
+  std::unique_ptr<ControlNet> controlnet;
 
   Model();
   ~Model();
@@ -298,7 +308,7 @@ struct FitEstimate {
 
 FitEstimate estimate_fit(const Model& model, int rows, int text, int ref_rows, int max_sparse_rows,
                          std::size_t floats, int steps, const plan::Settings& attention,
-                         bool has_cfg = false, bool has_dwd = false);
+                         bool has_cfg = false, bool has_dwd = false, bool has_control = false);
 
 void prepare(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
              cudaStream_t stream = nullptr);

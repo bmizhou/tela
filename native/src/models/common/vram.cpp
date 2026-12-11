@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <limits>
@@ -105,13 +106,45 @@ std::size_t usable_bytes_or_fallback(int device, std::size_t owned_bytes, std::s
   try {
     return usable_bytes(device, owned_bytes, cap_bytes, fixed_bytes);
   } catch (...) {
-    static std::once_flag logged_once;
-    std::call_once(logged_once, [] {
-      log("[tela:perf]", "event=vram_estimate_fallback reason=cudaMemGetInfo_failed impact=assume_24gb");
-    });
     const std::size_t raw = cap_bytes > 0 ? sat_sub(cap_bytes, k_ctx_overhead_bytes) : (std::size_t(24) << 30);
+    static std::once_flag logged_once;
+    std::call_once(logged_once, [cap_bytes] {
+      log("[tela:perf]",
+          cap_bytes > 0 ? "event=vram_estimate_fallback reason=cudaMemGetInfo_failed impact=use_vram_budget"
+                        : "event=vram_estimate_fallback reason=cudaMemGetInfo_failed impact=assume_24gb");
+    });
     return sat_sub(budget_from_raw(raw), fixed_bytes);
   }
+}
+
+bool is_unified_memory(int device) noexcept {
+  static const bool has_driver = os::load_library(os::cuda_driver_library_name()) != nullptr;
+  if (!has_driver) return false;
+  int dev = device;
+  if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    dev = 0;
+  }
+  if (dev < 0) return false;
+  static std::array<std::atomic<std::int8_t>, 64> cache{};
+  if (dev < static_cast<int>(cache.size())) {
+    const std::int8_t cached = cache[static_cast<std::size_t>(dev)].load(std::memory_order_acquire);
+    if (cached != 0) return cached == 2;
+  }
+  int integrated = 0;
+  if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  const bool result = (integrated != 0);
+  if (dev < static_cast<int>(cache.size())) {
+    cache[static_cast<std::size_t>(dev)].store(result ? 2 : 1, std::memory_order_release);
+  }
+  return result;
+}
+
+os::HostBudget probe_host_budget(int device) noexcept {
+  return os::probe_host_budget(!is_unified_memory(device));
 }
 
 int fit_resident(std::size_t avail_bytes, std::span<const std::size_t> block_bytes,

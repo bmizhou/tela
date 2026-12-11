@@ -15,7 +15,13 @@ EOF
 BUILD_DIR=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --build-dir) BUILD_DIR="$2"; shift 2 ;;
+    --build-dir)
+      if [[ $# -lt 2 ]]; then
+        echo "error: --build-dir requires a directory argument" >&2
+        usage
+        exit 2
+      fi
+      BUILD_DIR="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *)
       if [[ -z "${BUILD_DIR}" ]]; then
@@ -76,6 +82,8 @@ TESTS=(
   "test_kernels_attn_window2d --fast"
   "test_relayvsr_ops"
   "test_relayvsr_dit_and_flash_vae"
+  "test_h3_latent_upscaler"
+  "test_kernels_controlnet"
 )
 
 START_S=$(date +%s.%N)

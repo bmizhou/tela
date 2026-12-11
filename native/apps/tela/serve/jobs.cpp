@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <format>
 #include <limits>
@@ -322,6 +323,19 @@ void serve_detail::ServerCore::run_video_worker() {
       if (err) { std::error_code ec; fs::remove(rec->output_path, ec); }
       events_cv.notify_all();
     };
+    auto log_job_error = [&](std::string_view job_id, std::string_view msg) {
+      if (backend.log_format == "json") {
+        const std::string line =
+            nlohmann::json{{"ts", unix_now()}, {"event", "video_job_failed"}, {"job_id", job_id}, {"error", msg}}
+                .dump() +
+            "\n";
+        std::fwrite(line.data(), 1, line.size(), stderr);
+      } else {
+        std::fprintf(stderr, "tela serve: video job %.*s failed: %.*s\n", int(job_id.size()), job_id.data(),
+                     int(msg.size()), msg.data());
+      }
+      std::fflush(stderr);
+    };
     try {
       if (!backend.render) throw std::runtime_error("render backend not configured");
       RenderSpec run_spec = rec->spec;
@@ -350,8 +364,13 @@ void serve_detail::ServerCore::run_video_worker() {
       const std::uint64_t sz = fs::file_size(rec->output_path, sz_ec);
       const bool owns_artifact = rec->spec.out.empty();
       finish(std::move(res), std::make_shared<ArtifactFile>(rec->output_path, sz_ec ? 0ull : sz, owns_artifact), std::nullopt);
-    } catch (const std::exception& e) { finish(std::nullopt, nullptr, e.what()); }
-    catch (...) { finish(std::nullopt, nullptr, std::string("unknown render error")); }
+    } catch (const std::exception& e) {
+      log_job_error(rec->id, e.what());
+      finish(std::nullopt, nullptr, e.what());
+    } catch (...) {
+      log_job_error(rec->id, "unknown render error");
+      finish(std::nullopt, nullptr, std::string("unknown render error"));
+    }
     rec->temp_inputs.clear();
   }
 }

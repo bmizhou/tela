@@ -1,4 +1,5 @@
 #include "check.h"
+#include "controlnet_synth.h"
 #include "core/os.h"
 #include "core/safetensors.h"
 #include "engine/options.h"
@@ -82,6 +83,15 @@ void test_validate_matrix(const engine::Family& fam, const TempDir& tmp) {
                                                                "dwd_pixel_refiner.blocks.0.norm1.weight"});
   const std::string miss_png = (tmp.dir / "missing.png").string();
   const std::string miss_st = (tmp.dir / "missing.safetensors").string();
+  const std::string cn = "controlnet=" +
+                         test_controlnet::write_net(
+                             tmp.dir, "union.safetensors",
+                             test_controlnet::FakeNet{.blocks = 1,
+                                                      .metadata = {{"minimax_h3_fun_controlnet", "adaln_basis"},
+                                                                   {"control_blocks_places", "[0]"}}})
+                             .string();
+  const std::string cn_media = "control=" + touch(tmp.dir / "depth.mp4");
+  const std::string bad_cn = "controlnet=" + write_st(tmp.dir / "not_cn.safetensors", {"blocks.0.attn.out_proj.weight"});
 
   struct Case {
     const char* name;
@@ -104,6 +114,18 @@ void test_validate_matrix(const engine::Family& fam, const TempDir& tmp) {
       {"facefix + pins", {canvas, mask, "facefix=on", "pins=0"}, "--facefix"},
       {"dwd missing tensors", {bad_dwd}, "dwd"},
       {"dwd 0 blocks", {noblk_dwd}, "dwd"},
+      {"missing controlnet", {"controlnet=" + miss_st, cn_media}, "ControlNet"},
+      {"controlnet not a ControlNet", {bad_cn, cn_media}, "missing control_proj_in.weight"},
+      {"controlnet without control", {cn}, "--control"},
+      {"control without controlnet", {cn_media}, "--controlnet"},
+      {"missing control", {cn, "control=" + miss_png}, "control"},
+      {"controlnet start after end", {cn + ":1.0:0.8:0.2", cn_media}, "start <= end"},
+      {"controlnet + step-cache", {cn, cn_media, "step-cache=tea"}, "--step-cache"},
+      {"controlnet + window-frames", {cn, cn_media, "window-frames=49"}, "--window-frames"},
+      {"controlnet + ref-cache", {cn, cn_media, "ref-cache=on"}, "--ref-cache"},
+      {"controlnet + reuse", {cn, cn_media, "reuse-blocks=10"}, "--reuse"},
+      {"controlnet + canvas", {cn, cn_media, canvas}, "--canvas"},
+      {"valid controlnet", {cn + ":1.5:0:0.75", cn_media}, ""},
       {"valid full inpaint+dwd", {canvas, mask, "denoise=0.6", ref_mask, refmod, good_dwd}, ""},
       {"valid facefix", {canvas, mask, "facefix=on", "denoise=0.5"}, ""},
   };
@@ -344,22 +366,20 @@ void test_canvas_audio_matrix() {
 
 void test_resident_codec_vram_guard() {
   constexpr std::size_t GiB = std::size_t(1) << 30;
-  require(!engine::allows_resident_codecs(false, 24 * GiB, 24 * GiB), "preload=off always disables residency");
-  require(!engine::allows_resident_codecs(true, 0, 8 * GiB), "auto budget on 8 GiB must block codec preload");
-  require(!engine::allows_resident_codecs(true, 0, 12 * GiB), "auto budget on 12 GiB must block codec preload");
-  require(!engine::allows_resident_codecs(true, 0, 16 * GiB), "auto budget on 16 GiB must block codec preload");
-  require(!engine::allows_resident_codecs(true, 16 * GiB, 24 * GiB), "16 GiB budget on 24 GiB must block codec preload");
-  require(!engine::allows_resident_codecs(true, 24 * GiB, 16 * GiB), "24 GiB budget on 16 GiB must block codec preload");
-  require(!engine::allows_resident_codecs(true, 0, 0), "unknown GPU with auto budget must block codec preload");
-  require(engine::allows_resident_codecs(true, 0, 24 * GiB), "auto budget on 24 GiB allows codec preload");
-  require(engine::allows_resident_codecs(true, 24 * GiB, 24 * GiB), "24 GiB budget on 24 GiB allows codec preload");
-  require(engine::allows_resident_codecs(true, 20 * GiB, 24 * GiB), "20 GiB budget on 24 GiB allows codec preload");
-
   const std::size_t wddm_16gb_budget = vram::usable_from_free(30 * GiB, 14 * GiB, true, 0, 0, 0);
-  require(!engine::allows_resident_codecs(true, wddm_16gb_budget, 16 * GiB),
-          "WDDM 16 GiB (cuda_free=30G, nvml_free=14G) must disable resident codecs");
-  require(!engine::allows_resident_codecs(true, wddm_16gb_budget, 24 * GiB),
-          "WDDM-clamped 14 GiB budget must disable resident codecs even on 24 GiB nominal total");
+  require(wddm_16gb_budget < 14 * GiB, "WDDM NVML cap constrains GPU VRAM independently of host RAM");
+
+  const os::HostBudget host_64g_linux{64 * GiB, 54 * GiB, 48 * GiB, true};
+  const os::HostBudget host_64g_wddm{64 * GiB, 54 * GiB, 16 * GiB, true};
+  const os::HostBudget host_24g_cap{24 * GiB, 20 * GiB, 18 * GiB, true};
+  const std::size_t text_32b_i8 = (std::size_t(253) << 30) / 10;
+  const std::size_t dit_tail_6g = 6 * GiB;
+  require(os::plan_host_tier(text_32b_i8 + dit_tail_6g, text_32b_i8, host_64g_linux) == os::HostTier::host_pinned,
+          "16 GiB GPU on 64 GiB Linux host allows pinned 32B INT8 codec residency");
+  require(os::plan_host_tier(text_32b_i8 + dit_tail_6g, text_32b_i8, host_64g_wddm) == os::HostTier::host_pageable,
+          "16 GiB GPU on 64 GiB WDDM host allows pageable 32B INT8 codec residency");
+  require(os::plan_host_tier(text_32b_i8, text_32b_i8, host_24g_cap) == os::HostTier::disk,
+          "24 GiB host RAM cap degrades 32B INT8 to disk");
 }
 
 }

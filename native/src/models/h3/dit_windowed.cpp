@@ -249,7 +249,7 @@ struct QkvStatsBank {
   std::size_t slot_floats = 0;
   std::size_t slot_bytes = 0;
   std::vector<std::vector<float>> stats;
-  std::vector<std::array<bool, block_count * 2>> valid;
+  std::vector<decltype(Buffers::qkv_stats_valid)> valid;
 };
 
 void copy_qkv_stats_branch0_d2h(const Buffers& b, QkvStatsBank& bank, std::size_t wi, cudaStream_t stream) {
@@ -1199,10 +1199,14 @@ Request make_window_request(const Request& base, std::span<const ContextWindow> 
 Result render_windowed(Model& model, const Request& base, std::span<const ContextWindow> windows,
                        const plan::Settings& attention, cudaStream_t stream, int seq_steps) {
   if (windows.empty()) throw std::runtime_error("sampler: render_windowed requires at least one window");
+  if (!base.control_latent.empty())
+    throw std::runtime_error("sampler: render_windowed does not support --controlnet yet; use --window-frames 0 or lower --frames/--size");
   if (base.cfg_scale > 1.0f)
     throw std::runtime_error("sampler: render_windowed does not support CFG (--cfg > 1.0); use --cfg 1.0 or increase --window-frames");
   if (!base.dwd_adapter.empty())
     throw std::runtime_error("sampler: render_windowed does not support --dwd-adapter; disable --dwd-adapter or increase --window-frames");
+  if (base.stop_after_step > 0)
+    throw std::runtime_error("sampler: render_windowed does not support --stop-after-step; increase --window-frames");
   const int steps = int(base.sigmas.size()) - 1;
   if (steps < 1) throw std::runtime_error("sampler: render_windowed needs at least 2 sigmas");
 

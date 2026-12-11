@@ -3,6 +3,7 @@
 #include "core/arena.h"
 #include "engine/inpaint.h"
 #include "engine/media.h"
+#include "engine/pipeline.h"
 #include "h3/engine.h"
 #include "models/h3/codecopsd.h"
 #include "models/h3/config.h"
@@ -87,7 +88,9 @@ struct KeyframeInputs {
 struct Canvas {
   std::vector<float> latent;
   std::vector<float> mask;
+  std::vector<float> audio_latent;
   int t = 0, h = 0, w = 0;
+  int audio_t = 0;
   bool empty() const noexcept { return latent.empty(); }
 };
 struct RefModBlock {
@@ -118,7 +121,7 @@ struct Encoded {
   std::vector<RefModBlock> refmods;
 };
 
-enum class AudioMode : std::uint8_t { forced, generate, none };
+enum class AudioMode : std::uint8_t { forced, generate, none, locked_latent };
 enum class DiffDiffusion : std::uint8_t { auto_, on, off };
 enum class WindowBlendMode : std::uint8_t { auto_, average, pin, warmup };
 
@@ -142,7 +145,7 @@ constexpr bool is_partial_audio_lock(AudioMode mode, AudioWindow window) noexcep
 }
 
 constexpr bool needs_audio_decode(AudioMode mode, AudioWindow window) noexcept {
-  return mode == AudioMode::generate || is_partial_audio_lock(mode, window);
+  return mode == AudioMode::generate || mode == AudioMode::locked_latent || is_partial_audio_lock(mode, window);
 }
 
 struct PackSettings {
@@ -162,6 +165,7 @@ struct PackSettings {
   std::vector<int> pins;
   float keyframe_until = 0.f;
   float denoise = 1.f;
+  int resume_step = 0;
   DiffDiffusion diff_diffusion = DiffDiffusion::auto_;
   bool is_facefix = false;
 
@@ -234,7 +238,8 @@ std::vector<h3_audio_ref> input_audios(const h3_inputs& inputs);
 std::vector<h3_audio_ref> standalone_audios(const h3_inputs& inputs, AudioMode audio_mode = AudioMode::forced);
 h3_audio_ref forced_audio_source(const h3_inputs& inputs, AudioMode audio_mode = AudioMode::forced);
 void resolve_render_audio(h3_inputs& eff, PackSettings& pack, bool has_explicit_audio_mode,
-                          std::vector<float>& canvas_audio_buf, inpaint::CanvasMedia& canvas, int canvas_frames);
+                          std::vector<float>& canvas_audio_buf, inpaint::CanvasMedia& canvas, int canvas_frames,
+                          bool has_canvas_audio_latent = false);
 
 Geometry geometry(const h3_inputs& inputs, const PackSettings& settings, const KeyframeInputs* keyframes = nullptr);
 
@@ -272,24 +277,15 @@ struct CodecPaths {
   text_encoder::WeightPrecision text_precision = text_encoder::WeightPrecision::int8;
   std::optional<std::size_t> vram_budget;
   std::optional<bool> is_preload_codecs;
+  int device = 0;
+  std::size_t peer_host_need_bytes = 0;
   std::filesystem::path spill_dir;
   std::filesystem::path prompt_dir;
 };
 
 enum class Stage : std::uint8_t { video_dec, image_dec, audio_dec };
 
-constexpr std::size_t k_tight_codec_vram_bytes = std::size_t(16) << 30;
 constexpr std::size_t k_codec_preload_vram_bytes = std::size_t(1) << 30;
-
-constexpr bool allows_resident_codecs(bool is_preload_codecs, std::size_t vram_budget_bytes,
-                                      std::size_t device_total_bytes) noexcept {
-  if (!is_preload_codecs) return false;
-  const std::size_t effective_bytes =
-      vram_budget_bytes > 0
-          ? (device_total_bytes > 0 ? std::min(vram_budget_bytes, device_total_bytes) : vram_budget_bytes)
-          : device_total_bytes;
-  return effective_bytes > k_tight_codec_vram_bytes;
-}
 
 class Codecs {
  public:
@@ -319,7 +315,11 @@ class Codecs {
   Codecs(const Codecs&) = delete;
   Codecs& operator=(const Codecs&) = delete;
 
-  void configure(std::size_t vram_budget, bool is_preload_codecs);
+  void configure(std::size_t vram_budget, bool is_preload_codecs, std::size_t peer_host_need_bytes = 0);
+  void set_peer_host_need(std::size_t peer_host_need_bytes) noexcept;
+  static bool host_fits_codecs(const CodecPaths& paths) noexcept;
+  bool has_resident_text() const noexcept;
+  ResidencyStatus residency_status() const noexcept;
   void check_required(bool need_video_enc, bool need_video_dec, bool need_image_dec, bool need_audio) const;
   bool should_overlap_encode() const;
   void set_encode_overlap(bool active) noexcept;

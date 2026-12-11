@@ -10,6 +10,7 @@
 #include "core/spill_file.h"
 #include "engine/media.h"
 #include "gpu/profile.h"
+#include "models/common/vram.h"
 
 #include <cuda_runtime.h>
 
@@ -29,62 +30,22 @@ namespace {
 
 namespace fs = std::filesystem;
 
-Options parse_with_auto_preset(const char* const* pairs, int count, const Options& base, bool allow_auto_preset) {
+Options parse_c_options(const char* const* pairs, int count, const Options& base, bool allow_auto_preset) {
   if (count < 0 || (count > 0 && !pairs))
     throw std::runtime_error("options: a negative count or a missing list");
-  int scan_from = 0;
-  bool has_reset = false;
+  std::vector<std::string_view> views;
+  views.reserve(std::size_t(count));
   for (int i = 0; i < count; ++i) {
     if (!pairs[i]) throw std::runtime_error("options: null entry at " + std::to_string(i));
-    const std::string_view p(pairs[i]);
-    if (p.substr(0, p.find('=')) == "reset") {
-      has_reset = true;
-      scan_from = i + 1;
-    }
+    views.emplace_back(pairs[i]);
   }
-  bool has_preset_or_ckpt = (!has_reset && !base.checkpoint.empty());
-  bool has_active_upscaler = (!has_reset && base.upscaler.has_value());
-  for (int i = scan_from; i < count; ++i) {
-    const auto [k, v, has_eq] = parse::split_pair(pairs[i], true);
-    if (k == "preset" || k == "checkpoint") has_preset_or_ckpt = true;
-    if (k == "upscaler" && has_eq) {
-      const std::string low = parse::ascii_lower(v);
-      has_active_upscaler = (low != "off" && low != "none" && !low.empty());
-    }
-  }
-  std::string auto_preset;
-  if (allow_auto_preset && !has_preset_or_ckpt && !has_active_upscaler) {
-    if (const fs::path p = find_default_preset(os::executable_dir()); !p.empty())
-      auto_preset = "preset=" + p.string();
-  }
-  std::vector<std::string_view> head;
-  head.reserve(std::size_t(scan_from));
-  for (int i = 0; i < scan_from; ++i) head.emplace_back(pairs[i]);
-  std::vector<std::string_view> tail;
-  tail.reserve(std::size_t(count - scan_from));
-  for (int i = scan_from; i < count; ++i) tail.emplace_back(pairs[i]);
-
-  Options parsed = base;
-  if ((count > 0 || !auto_preset.empty()) && !parsed.history.empty())
-    parsed.history.push_back({OptionEvent::Kind::call_break, {}});
-  bool has_loras = false;
-  apply_pairs(parsed, head, has_loras);
-  if (!auto_preset.empty()) {
-    const std::string_view preset_sv(auto_preset);
-    apply_pairs(parsed, std::span(&preset_sv, 1), has_loras);
-    parsed.auto_preset_lora_count = parsed.loras.size();
-    parsed.auto_preset_extra_count = parsed.extra.size();
-  }
-  apply_pairs(parsed, tail, has_loras);
-  dedupe_auto_preset_loras(parsed.loras, parsed.auto_preset_lora_count);
-  apply_env_defaults(parsed);
-  return parsed;
+  return parse_with_auto_preset(views, base, allow_auto_preset);
 }
 
-fs::path resolve_checkpoint(const Options& opts, const Family* prefer_family) {
+fs::path resolve_checkpoint(const Options& opts, const Family* prefer_family, bool emit_log = false) {
   const auto roots = parse::model_search_roots(opts.has_explicit_models ? opts.models : fs::path{});
   if (!opts.checkpoint.empty()) {
-    return parse::resolve_model(opts.checkpoint, "diffusion_models", roots, "checkpoint");
+    return parse::resolve_model(opts.checkpoint, "diffusion_models", roots, "checkpoint", true, emit_log);
   }
   const bool fp4 = gpu::has_fp4_device(opts.device);
   if (prefer_family && prefer_family->find_default_ckpt) {
@@ -150,9 +111,15 @@ void teardown_pipeline(Pipeline* pipe, cudaStream_t stream) noexcept {
   gpu::drain_teardown(stream);
 }
 
+void publish_residency_status(h3_engine& e) noexcept {
+  const ResidencyStatus st = (e.is_ready && e.pipeline) ? e.pipeline->residency_status() : ResidencyStatus{};
+  std::lock_guard<std::mutex> lk(e.status_mu);
+  e.cached_status = st;
+}
+
 void commit_engine_state(h3_engine& e, const Family* fam, std::unique_ptr<Pipeline> pipe, Options next,
                          const gpu::Profile& profile, const Family* up_fam, ModelSpec up_spec, Options up_opts,
-                         bool standalone_up) {
+                         std::uint64_t up_ckpt_bytes, bool standalone_up) {
   if (pipe) e.pipeline = std::move(pipe);
   e.family = fam;
   e.options = std::move(next);
@@ -160,6 +127,7 @@ void commit_engine_state(h3_engine& e, const Family* fam, std::unique_ptr<Pipeli
   e.upscaler_family = up_fam;
   e.upscaler_spec = up_spec;
   e.upscaler_options = std::move(up_opts);
+  e.upscaler_ckpt_bytes = up_ckpt_bytes;
   e.last_meta = e.pipeline->meta();
   const ModelSpec ms = e.pipeline->spec();
   e.last_spec = {ms.default_fps, ms.latent_channels, 0, 0, 0, ms.family ? ms.family : ""};
@@ -356,7 +324,7 @@ const Family* probe_family_path(const fs::path& path) {
   return probed ? probed->family : nullptr;
 }
 
-fs::path resolve_upscaler_path(const fs::path& spec, std::span<const parse::ModelRoot> roots) {
+fs::path resolve_upscaler_path(const fs::path& spec, std::span<const parse::ModelRoot> roots, bool emit_log) {
   if (spec.empty()) throw parse::ValidationError("upscaler: checkpoint is empty", "upscaler");
   if (!parse::is_bare_filename(spec)) return spec;
   std::error_code ec;
@@ -365,13 +333,13 @@ fs::path resolve_upscaler_path(const fs::path& spec, std::span<const parse::Mode
       if (rt.dir.empty()) continue;
       const fs::path cand = rt.dir / folder / spec;
       if (fs::exists(cand, ec) && !ec) {
-        log("model", "upscaler=" + cand.string() + " [" + (rt.source ? rt.source : "") + "]");
+        if (emit_log) log("model", "upscaler=" + cand.string() + " [" + (rt.source ? rt.source : "") + "]");
         return cand;
       }
       if (!spec.has_extension()) {
         const fs::path with_ext = rt.dir / folder / (spec.string() + ".safetensors");
         if (fs::exists(with_ext, ec) && !ec) {
-          log("model", "upscaler=" + with_ext.string() + " [" + (rt.source ? rt.source : "") + "]");
+          if (emit_log) log("model", "upscaler=" + with_ext.string() + " [" + (rt.source ? rt.source : "") + "]");
           return with_ext;
         }
       }
@@ -381,11 +349,11 @@ fs::path resolve_upscaler_path(const fs::path& spec, std::span<const parse::Mode
   for (const Family& f : families()) {
     if (!f.resolve_alias) continue;
     if (const fs::path hit = f.resolve_alias(alias, roots); !hit.empty()) {
-      log("model", "upscaler=" + hit.string() + " [alias:" + alias + "]");
+      if (emit_log) log("model", "upscaler=" + hit.string() + " [alias:" + alias + "]");
       return hit;
     }
   }
-  return parse::resolve_model(spec, "diffusion_models", roots, "upscaler");
+  return parse::resolve_model(spec, "diffusion_models", roots, "upscaler", true, emit_log);
 }
 
 RenderMeta render_meta(const h3_engine* e) {
@@ -393,8 +361,18 @@ RenderMeta render_meta(const h3_engine* e) {
   return e->last_meta;
 }
 
+ResidencyStatus residency_status(const h3_engine* e) noexcept {
+  if (!e) return {};
+  std::lock_guard<std::mutex> lk(e->status_mu);
+  return e->cached_status;
+}
+
 fs::path resolved_checkpoint(const h3_engine* e) {
   return e ? e->options.checkpoint : fs::path{};
+}
+
+std::string resolved_preset_label(const h3_engine* e) {
+  return e ? preset_label(e->options) : std::string{};
 }
 
 namespace detail {
@@ -408,7 +386,11 @@ h3_engine* open(const char* const* options, int count, h3_progress_fn fn, void* 
 }
 
 void set(h3_engine& e, const char* const* options, int count) {
-  Options next = parse_with_auto_preset(options, count, e.options, true);
+  ScopeGuard sync_status([&] { publish_residency_status(e); });
+  Options next = parse_c_options(options, count, e.options, true);
+  if (!next.preset.empty() &&
+      (!e.is_ready || next.preset != e.options.preset || next.is_auto_preset != e.options.is_auto_preset))
+    log("model", "preset=" + parse::utf8_from_path(next.preset) + (next.is_auto_preset ? " (auto)" : ""));
   RamBudgetGuard ram_guard(next, &e.options, !e.is_ready);
   bool ckpt_passed = false;
   for (int i = 0; i < count; ++i) {
@@ -436,6 +418,7 @@ void set(h3_engine& e, const char* const* options, int count) {
     next.checkpoint = ckpt;
     target = probed->family;
     primary_spec = probed->spec;
+    validate_control(next, primary_spec, true);
     if (target->validate) target->validate(next);
   } else {
     try {
@@ -460,6 +443,7 @@ void set(h3_engine& e, const char* const* options, int count) {
           next.checkpoint.filename().string() + " is an upscaler — use --upscaler " + stem + ":x2 --ref <input>",
           "checkpoint");
     }
+    validate_control(next, primary_spec, true);
     if (target->validate) target->validate(next);
     resolved_up = resolve_and_validate_upscaler(next, primary_spec);
   }
@@ -490,7 +474,7 @@ void set(h3_engine& e, const char* const* options, int count) {
     }
     e.pipeline->set_cancel_flag(nullptr);
     commit_engine_state(e, target, nullptr, std::move(next), profile, resolved_up.family, resolved_up.spec,
-                        std::move(resolved_up.options), standalone_upscaler);
+                        std::move(resolved_up.options), resolved_up.total_bytes, standalone_upscaler);
     ram_guard.commit();
     return;
   }
@@ -503,6 +487,7 @@ void set(h3_engine& e, const char* const* options, int count) {
     e.upscaler_family = nullptr;
     e.upscaler_spec = {};
     e.upscaler_options = {};
+    e.upscaler_ckpt_bytes = 0;
     e.last_result = {};
     e.last_meta = {};
     e.last_spec = {};
@@ -532,11 +517,12 @@ void set(h3_engine& e, const char* const* options, int count) {
   }
   next_pipe->set_cancel_flag(nullptr);
   commit_engine_state(e, target, std::move(next_pipe), std::move(next), profile, resolved_up.family, resolved_up.spec,
-                      std::move(resolved_up.options), standalone_upscaler);
+                      std::move(resolved_up.options), resolved_up.total_bytes, standalone_upscaler);
   ram_guard.commit();
 }
 
 void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
+  ScopeGuard sync_status([&] { publish_residency_status(e); });
   if (!e.is_ready || !e.pipeline)
     throw std::runtime_error("the engine has no weights loaded: the last h3_set failed, set valid options again");
   CUDA_CHECK(cudaSetDevice(e.options.device));
@@ -603,22 +589,33 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
       xfer.spilled_frames = xfer.spill_session->write_host(
           reinterpret_cast<const std::byte*>(xfer.frames.data()), xfer.frames.size());
       std::vector<std::uint8_t>().swap(xfer.frames);
-      perf::state().note("upscaler_stage_spilled", "StageTransfer frames spilled to disk to stay under host RAM cap");
     }
 
     std::size_t free_before = 0, total_vram = 0;
     const bool has_before = (cudaMemGetInfo(&free_before, &total_vram) == cudaSuccess);
 
-    constexpr std::size_t k_min_warm_host_ram_bytes = std::size_t(8) << 30;
-    const bool hard_deload =
-        e.options.is_oneshot || e.options.vram_budget_bytes > 0 || avail_host < k_min_warm_host_ram_bytes;
+    const int dev = e.options.device;
+    const std::size_t base_bytes = e.pipeline->vram_mapped_bytes();
+    const std::size_t post_park_vram = vram::usable_bytes_or_fallback(dev, base_bytes, e.options.vram_budget_bytes);
+    const std::size_t up_host_need =
+        vram::sat_sub(static_cast<std::size_t>(e.upscaler_ckpt_bytes), post_park_vram);
+    const os::HostBudget budget = vram::probe_host_budget(dev);
+    bool hard_deload =
+        e.options.is_oneshot ||
+        os::plan_host_tier(vram::sat_add(base_bytes, up_host_need), 0, budget) == os::HostTier::disk;
+    if (!hard_deload) {
+      e.pipeline->free_vram(e.stream);
+      gpu::sync_setup(e.stream);
+      if (e.upscaler_spec.min_vram_bytes > 0 &&
+          vram::usable_bytes_or_fallback(dev, 0, e.options.vram_budget_bytes) < e.upscaler_spec.min_vram_bytes) {
+        hard_deload = true;
+      }
+    }
     if (hard_deload) {
       e.pipeline->release_vram(e.stream);
       e.needs_reconfigure = true;
-    } else {
-      e.pipeline->free_vram(e.stream);
+      gpu::sync_setup(e.stream);
     }
-    gpu::sync_setup(e.stream);
 
     std::size_t free_after = 0;
     if (has_before && cudaMemGetInfo(&free_after, &total_vram) == cudaSuccess) {
@@ -630,9 +627,14 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
 
     if (e.cancelled.load(std::memory_order_acquire)) throw std::runtime_error("cancelled");
 
+    perf::state().reset();
+    perf::state().gpu_limit = e.options.gpu_limit;
+    if (xfer.spilled_frames.bytes > 0) {
+      perf::state().note("upscaler_stage_spilled", "StageTransfer frames spilled to disk to stay under host RAM cap");
+    }
+
     auto up = e.upscaler_family->create();
     up->set_cancel_flag(&e.cancelled);
-    const int dev = e.options.device;
     ScopeGuard up_guard([&] {
       gpu::NothrowDeviceGuard dg(dev);
       up->set_cancel_flag(nullptr);
@@ -667,6 +669,9 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
     hr.latent_t = 0;
     hr.latent_h = 0;
     hr.latent_w = 0;
+    hr.audio_latent.clear();
+    hr.audio_latent_shape = {};
+    hr.audio_latent_ndim = 0;
     hr.encode_ms += xfer.encode_ms;
     hr.pack_ms += xfer.pack_ms;
     hr.sample_ms += xfer.sample_ms;
@@ -695,6 +700,7 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
 }
 
 void free_vram(h3_engine& e) {
+  ScopeGuard sync_status([&] { publish_residency_status(e); });
   CUDA_CHECK(cudaSetDevice(e.options.device));
   if (e.stream) gpu::sync_setup(e.stream);
   if (e.pipeline) e.pipeline->free_vram(e.stream);
@@ -705,7 +711,9 @@ void free_vram(h3_engine& e) {
 void quantize_checkpoint(const char* const* options, int count, const char* out_path, h3_progress_fn fn, void* ctx) {
   if (!out_path || !*out_path)
     throw std::runtime_error("h3_quantize_checkpoint: out_path must not be empty");
-  Options opts = parse_with_auto_preset(options, count, {}, false);
+  Options opts = parse_c_options(options, count, {}, false);
+  if (!opts.preset.empty())
+    log("model", "preset=" + parse::utf8_from_path(opts.preset) + (opts.is_auto_preset ? " (auto)" : ""));
   RamBudgetGuard ram_guard(opts, nullptr, true);
   opts.checkpoint = resolve_quantize_input(opts);
   check_file(opts.checkpoint, "checkpoint");
@@ -714,7 +722,8 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
   select_device(opts.device);
   gpu::Stream stream = gpu::Stream::create(false);
 
-  if (try_quantize_encoder(opts, fs::path(out_path), stream, fn, ctx)) {
+  const fs::path out_file = parse::path_from_utf8(out_path);
+  if (try_quantize_encoder(opts, out_file, stream, fn, ctx)) {
     gpu::sync_download(stream);
     return;
   }
@@ -722,7 +731,7 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
   const Family* target = probe_family_path(opts.checkpoint);
   if (!target || !target->quantize)
     throw std::runtime_error(opts.checkpoint.string() + ": checkpoint family does not support quantize");
-  target->quantize(opts, fs::path(out_path), stream, fn, ctx);
+  target->quantize(opts, out_file, stream, fn, ctx);
   gpu::sync_download(stream);
 }
 

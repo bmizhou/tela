@@ -207,7 +207,7 @@ std::optional<engine::ModelSpec> probe_upscaler_opt_spec(const serve_detail::Ser
   if (raw.empty() || low == "off" || low == "none") return std::nullopt;
   try {
     const engine::UpscalerSpec us = engine::parse_upscaler_spec("upscaler", raw);
-    const fs::path ckpt = engine::resolve_upscaler_path(us.checkpoint, active_roots(s));
+    const fs::path ckpt = engine::resolve_upscaler_path(us.checkpoint, active_roots(s), false);
     if (const auto p = probe_cached(ckpt)) return p->spec;
   } catch (...) {}
   return std::nullopt;
@@ -338,12 +338,25 @@ void handle_health(serve_detail::ServerCore& s, httplib::Response& res) {
   const auto [free_mb, total_mb] = s.backend.vram_mb ? s.backend.vram_mb() : std::pair<std::uint64_t, std::uint64_t>{0, 0};
   const auto [queued, running] = s.count_active_jobs();
   const bool is_r = s.ready.load(std::memory_order_acquire) && !s.draining.load(std::memory_order_acquire);
+  const bool has_live = static_cast<bool>(s.backend.residency_status);
+  const engine::ResidencyStatus rs = has_live ? s.backend.residency_status() : engine::ResidencyStatus{};
+  const bool eff_preload = has_live ? (rs.has_aux_stages ? rs.aux_resident : false) : s.backend.preload_codecs;
   send_json(res, 200,
             {{"status", is_r ? "ok" : (s.draining.load(std::memory_order_acquire) ? "draining" : "loading")},
              {"ok", true}, {"ready", is_r}, {"version", H3_VERSION}, {"abi_version", h3_abi_version()},
              {"gpu", s.backend.gpu_name}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb},
-             {"preload_codecs", s.backend.preload_codecs}, {"renders", s.renders.load(std::memory_order_relaxed)},
-             {"jobs_queued", queued}, {"jobs_in_progress", running}});
+             {"preload_codecs", eff_preload}, {"renders", s.renders.load(std::memory_order_relaxed)},
+             {"jobs_queued", queued}, {"jobs_in_progress", running},
+             {"residency",
+              {{"has_aux_stages", rs.has_aux_stages},
+               {"preload_requested", has_live ? rs.preload_requested : s.backend.preload_codecs},
+               {"aux_resident", rs.aux_resident},
+               {"aux_tier", os::tier_name(rs.aux_tier)},
+               {"host_resident_bytes", rs.host_resident_bytes},
+               {"spill_bytes", rs.spill_bytes},
+               {"aux_evictions", rs.aux_evictions},
+               {"heap_parks", rs.heap_parks},
+               {"degraded_reason", rs.degraded_reason ? rs.degraded_reason : ""}}}});
 }
 
 void handle_metrics(serve_detail::ServerCore& s, httplib::Response& res) {
@@ -475,7 +488,7 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
   if (is_edit) wire_edit_canvas_and_mask(s, spec, mask_path, temps, family);
   spec.frames = 1;
   validate_spec_geometry(spec);
-  preflight_validate_options(spec.options, family);
+  preflight_validate_options(spec.options, family, mspec ? &*mspec : nullptr);
 
   const std::string img_id = next_id(s, "img");
   const std::string ext = (output_format == "jpeg") ? ".jpg" : (output_format == "webp" ? ".webp" : ".png");
@@ -556,7 +569,7 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
   const double fps = (mspec && mspec->default_fps > 0.f) ? double(mspec->default_fps) : double(k_default_video_fps);
   if (rec->spec.frames == 0 && rec->spec.seconds) rec->spec.frames = std::max(1, int(std::nearbyint(*rec->spec.seconds * fps)));
   validate_spec_geometry(rec->spec);
-  preflight_validate_options(rec->spec.options, family);
+  preflight_validate_options(rec->spec.options, family, mspec ? &*mspec : nullptr);
 
   rec->id = next_id(s, "vid");
   rec->model = rec->spec.model.empty() ? def_model : rec->spec.model;

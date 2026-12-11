@@ -1,6 +1,6 @@
 ---
 name: tela
-version: 0.5.18
+version: 0.5.19
 description: Run bare-metal multi-model video, audio, high-resolution image generation, and 2D/3D upscaling with sfumato-ai/tela. Pick a model under models/ and tasks/<model>/, or an engine-wide playbook in tasks/ (upscale, low-vram-ram, serve, quantize).
 ---
 
@@ -42,15 +42,16 @@ Universal `tela render` flags:
 
 | Flag | What it does |
 |---|---|
-| `--checkpoint <file>` / `--preset <name>` | Select a diffusion checkpoint or named preset |
-| `--lora <file[:strength[:fold\|branch\|ref]]\|none>` | Load LoRA (repeatable); `:fold` on INT8/BF16, `:branch` on INT4/NVFP4, `:ref` for reference-row adapters |
+| `--checkpoint <file>` / `--preset <name>` | Select a diffusion checkpoint or named preset; omitting both auto-loads `presets/default.txt` (default checkpoint, 6-step Pika LoRA, knots, `spark=on`) and logs `default.txt (auto)` at startup |
+| `--lora <file[:strength[:fold\|branch\|ref]]\|none>` | Load LoRA (repeatable); `:fold` on INT8/BF16, `:branch` on INT4/NVFP4, `:ref` for reference-row adapters; duplicate `--lora` files are automatically deduplicated (last wins) with a warning — raise `:<strength>` (e.g. `--lora <file>:2.0`) instead of passing the same file twice |
 | `-i` / `--input` / `--ref <path[:size][:w<spec>]>` | Repeatable image, video, or audio input/reference (`-i`/`--input` aliases `--ref`) |
+| `--controlnet <file[:strength[:start[:end]]]\|off\|none>` / `--control <image\|video\|off\|none>` | Model-agnostic ControlNet weights (`model_patches/`, defaults `1.0:0.0:1.0`) and guide media (video or still; supported models only, currently MiniMax-H3 video INT8/BF16) |
 | `--upscaler <name\|path\|off>[:x<f>][:quant=int8\|bf16][:vae=<p>][:<k>=<v>]` | Standalone or chained 2D/3D upscaler (`relayvsr`, `relayvsr-x2`, `seedvr2`, `seedvr2-7b`); standalone omits `--checkpoint`/`--prompt` and preserves native FPS + audio |
 | `--prompt <text\|@file>` | Prompt text or `@/abs/prompt.txt` (CLI only; HTTP endpoints take literal strings) |
 | `--size <WxH\|Xmp>` / `--frames <N>` | Output resolution (multiples of 32) and frame count (`1` for stills) |
 | `--audio <forced\|generate\|none\|path>[:<start>-<end>]` | Reuse guide audio (`forced`), synthesize audio (`generate`), mute (`none`), or attach an audio file; append `:<start>-<end>` with `s`/`ms` units for partial dialogue locks (`MiniMaxH3DialogueAudioLock` parity) keeping `[start, end)` sample-exact while regenerating ambience/SFX around it (e.g. `--audio voice.wav:0.4s-2.8s`, `--audio voice.wav:400ms-2800ms`, or `--audio forced:0.4s-2.8s` with a guide/`--canvas` video) |
 | `--sampler <name>` / `--steps <N>` / `--knots <csv>` / `--shift <V/A>` | Flow-matching solver, step count or explicit sigma ladder (mutually exclusive), and shift |
-| `--quant <part>=<type>` | Repeatable precision override (`dit=...`, `text=...`, `attn=...`, `vae-video-dec=...`) |
+| `--quant <part>=<type>` | Repeatable precision override (default full-fidelity INT8: `--quant dit=int8 --quant text=int8`; optional low-VRAM 4-bit: `dit=w4a8\|nvfp4\|nvfp4a8`, `text=w4a8\|nvfp4a8`, `attn=fp8\|int8\|fp4`, `vae-video-dec=int8`) |
 | `--text-encoder <path>` / `--plato-key <path>` | Override Qwen3-VL encoder (auto-sizes `2B/4B/8B/32B` `.safetensors` or HF directory); pair smaller encoders (`hidden != 5120`) with a calibrated Plato Key `.safetensors` (standard `weight`/`mu_x`/`mu_y` + `weight_vision` or Procrustes `R` schema, optional `token0_sink`; mint custom keys with `tools/calibrate_plato_key.py`) |
 | `--spark <on\|off>` | Block-sparse top-k attention for long videos and high-res stills |
 | `-o <path>` / `--name <tmpl>` / `--seed <N\|-1>` | Output file or folder (auto-created; omit `-o` for `~/tela-output/`); `--seed` defaults to `0` (`-1` or `random` picks a random 32-bit seed) |
@@ -64,14 +65,14 @@ Universal `tela render` flags:
 3. `$COMFYUI_MODELS` (auto-discovers `~/ComfyUI/models`, or `%USERPROFILE%\Documents\ComfyUI\models` on Windows) — read-only fallback (`COMFYUI_MODELS=off` disables).
 4. Explicit paths (`/abs/...`, `./...`) load directly with zero search.
 
-Expected subfolders under a root: `diffusion_models/`, `text_encoders/`, `vae/`, `loras/`, `refmods/`, `plato_keys/`.
+Expected subfolders under a root: `diffusion_models/`, `text_encoders/`, `vae/`, `loras/`, `model_patches/`, `refmods/`, `plato_keys/`.
 
 ## Universal golden rules
 
 1. **Read both the model guide and the task playbook.** `models/` holds prompting syntax, checkpoints, presets, and schedules; `tasks/` holds CLI workflows and engine guards.
 2. **Keep the live terminal HUD on.** Never pass `--preview off`; leave `--preview auto` (default) or `--preview on`.
 3. **Run `tela doctor` first on an unfamiliar machine.** Verify GPU architecture, VRAM/RAM, installed models, and `ffmpeg`/`ffprobe` before rendering.
-4. **Match LoRA mode to checkpoint precision.** `:fold` (default, `0 ms` overhead) requires INT8 or BF16 weights. Pre-quantized INT4 and NVFP4 checkpoints require `:branch`. `:ref` runs a runtime reference-row branch (works on INT8, INT4, and NVFP4). Default `--cfg` is `1.0` and default `--seed` is `0` (`--seed -1` for random).
+4. **Default to INT8 (`--quant dit=int8 --quant text=int8`) and match LoRA mode to checkpoint precision.** Use INT8 + `:fold` LoRAs (`0 ms` overhead) by default unless the user asks for optional low-VRAM 4-bit quantization (`dit=w4a8` / `dit=nvfp4`, which require `:branch`). Passing `--quant text=int8` explicitly keeps INT8 even when 4-bit text encoders are installed on disk. `:ref` runs a runtime reference-row branch (works on INT8, INT4, and NVFP4). Default `--cfg` is `1.0` and default `--seed` is `0` (`--seed -1` for random).
 5. **Respect geometry and non-overwrite behavior.** Explicit `WxH` must be positive multiples of 32. Image extensions (`.png`, `.jpg`, `.jpeg`, `.webp`) auto-set `--frames 1` and disable audio. Existing `-o` files auto-bump (`name_00001.ext`) unless `TELA_OVERWRITE=1`.
 6. **Never pass `--steps` and `--knots` together.** They are mutually exclusive and last flag wins.
 
