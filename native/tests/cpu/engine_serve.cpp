@@ -1016,6 +1016,41 @@ void test_prod_lifecycle_and_tsan_concurrency() {
   server.stop();
 }
 
+void test_explicit_out_preserved_on_shutdown() {
+  TempDir tmp("tela_keep_out");
+  const fs::path explicit_out = tmp.dir / "kept_25s_video.mp4";
+  cli::RenderBackend backend;
+  backend.default_model = "default_h3.safetensors";
+  backend.work_dir = tmp.dir / "work";
+  backend.allow_local_paths = true;
+  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+    write_bytes(spec.out, "MP4KEEP");
+    return cli::RenderResult{spec.out, 2.0, 1.0, 0.2, 0.1, 0.0, 0.5, 0.2, 0.1, false, 24, 64, 64, 0, 0};
+  };
+
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0);
+  server.start();
+  httplib::Client cli_http("127.0.0.1", server.port());
+  const nlohmann::json body = {{"prompt", "keep me"}, {"out", explicit_out.string()}};
+  const auto post = cli_http.Post("/v1/videos", body.dump(), "application/json");
+  require(post && post->status == 202, "explicit out /v1/videos accepted");
+  const std::string vid_id = nlohmann::json::parse(post->body).at("id").get<std::string>();
+  bool completed = false;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (std::chrono::steady_clock::now() < deadline) {
+    const auto g = cli_http.Get("/v1/videos/" + vid_id);
+    if (g && g->status == 200 && nlohmann::json::parse(g->body)["status"] == "completed") {
+      completed = true;
+      break;
+    }
+    std::this_thread::yield();
+  }
+  require(completed, "explicit out job completed");
+  require(fs::is_regular_file(explicit_out), "explicit out file exists while running");
+  server.stop();
+  require(fs::is_regular_file(explicit_out), "explicit out file must survive server shutdown");
+}
+
 }
 
 int main() {
@@ -1028,5 +1063,6 @@ int main() {
     test_openai_videos_contract();
     test_http_smuggling_fail_closed();
     test_prod_lifecycle_and_tsan_concurrency();
+    test_explicit_out_preserved_on_shutdown();
   });
 }

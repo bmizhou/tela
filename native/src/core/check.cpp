@@ -12,6 +12,16 @@
 #include <sstream>
 #include <unordered_map>
 
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#endif
+
 namespace h3 {
 namespace {
 
@@ -70,12 +80,44 @@ std::vector<std::string> run_lines(const std::string& cmd) {
   return lines;
 }
 
+#ifdef _WIN32
+std::string to_utf8_safe(std::string_view raw) {
+  if (raw.empty()) return {};
+  if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw.data(), int(raw.size()), nullptr, 0) > 0) {
+    return std::string(raw);
+  }
+  const UINT cps[] = {GetOEMCP(), GetACP(), 936u};
+  for (UINT cp : cps) {
+    if (cp == 0 || cp == CP_UTF8) continue;
+    const int wn = MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, raw.data(), int(raw.size()), nullptr, 0);
+    if (wn <= 0) continue;
+    std::wstring w(std::size_t(wn), L'\0');
+    MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, raw.data(), int(raw.size()), w.data(), wn);
+    const int un = WideCharToMultiByte(CP_UTF8, 0, w.data(), wn, nullptr, 0, nullptr, nullptr);
+    if (un <= 0) continue;
+    std::string out(std::size_t(un), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), wn, out.data(), un, nullptr, nullptr);
+    return out;
+  }
+  std::string safe;
+  safe.reserve(raw.size());
+  for (unsigned char c : raw) safe.push_back(c < 0x80 ? char(c) : '?');
+  return safe;
+}
+#endif
+
 std::string short_path(std::string_view raw) {
   raw = trim(raw);
   if (raw.empty()) return "?";
-  const std::filesystem::path p(raw);
-  const std::string base = p.filename().string();
-  return base.empty() ? std::string(raw) : base;
+#ifdef _WIN32
+  std::string s = to_utf8_safe(raw);
+#else
+  std::string s(raw);
+#endif
+  while (!s.empty() && (s.back() == '/' || s.back() == '\\')) s.pop_back();
+  if (s.empty()) return "?";
+  const std::size_t slash = s.find_last_of("/\\");
+  return slash == std::string::npos ? s : s.substr(slash + 1);
 }
 
 bool is_interpreter(std::string_view name) {

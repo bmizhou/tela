@@ -31,10 +31,12 @@ using Clock = std::chrono::steady_clock;
 struct ArtifactFile {
   std::filesystem::path path;
   std::uint64_t bytes = 0;
+  bool remove_on_destroy = true;
   ArtifactFile() = default;
-  explicit ArtifactFile(std::filesystem::path p, std::uint64_t sz = 0) : path(std::move(p)), bytes(sz) {}
+  explicit ArtifactFile(std::filesystem::path p, std::uint64_t sz = 0, bool rm = true)
+      : path(std::move(p)), bytes(sz), remove_on_destroy(rm) {}
   ~ArtifactFile() noexcept {
-    if (!path.empty()) {
+    if (remove_on_destroy && !path.empty()) {
       std::error_code ec;
       std::filesystem::remove(path, ec);
     }

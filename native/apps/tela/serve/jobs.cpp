@@ -348,7 +348,8 @@ void serve_detail::ServerCore::run_video_worker() {
       renders.fetch_add(1, std::memory_order_relaxed);
       std::error_code sz_ec;
       const std::uint64_t sz = fs::file_size(rec->output_path, sz_ec);
-      finish(std::move(res), std::make_shared<ArtifactFile>(rec->output_path, sz_ec ? 0ull : sz), std::nullopt);
+      const bool owns_artifact = rec->spec.out.empty();
+      finish(std::move(res), std::make_shared<ArtifactFile>(rec->output_path, sz_ec ? 0ull : sz, owns_artifact), std::nullopt);
     } catch (const std::exception& e) { finish(std::nullopt, nullptr, e.what()); }
     catch (...) { finish(std::nullopt, nullptr, std::string("unknown render error")); }
     rec->temp_inputs.clear();

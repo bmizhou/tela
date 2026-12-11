@@ -305,12 +305,11 @@ const char* cuda_driver_library_name() noexcept {
 void* load_nvml_library() noexcept {
 #ifdef _WIN32
   if (void* lib = load_library("nvml.dll")) return lib;
-  char pf[384] = {};
-  const DWORD pf_len = GetEnvironmentVariableA("ProgramFiles", pf, DWORD(sizeof(pf)));
-  if (pf_len > 0 && pf_len < sizeof(pf)) {
-    char path[512] = {};
-    const int n = std::snprintf(path, sizeof(path), "%s\\NVIDIA Corporation\\NVSMI\\nvml.dll", pf);
-    if (n > 0 && std::size_t(n) < sizeof(path)) return load_library(path);
+  wchar_t pf[512] = {};
+  const DWORD pf_len = GetEnvironmentVariableW(L"ProgramFiles", pf, DWORD(sizeof(pf) / sizeof(pf[0])));
+  if (pf_len > 0 && pf_len < sizeof(pf) / sizeof(pf[0])) {
+    std::wstring path = std::wstring(pf, pf_len) + L"\\NVIDIA Corporation\\NVSMI\\nvml.dll";
+    return static_cast<void*>(LoadLibraryW(path.c_str()));
   }
 #endif
   return nullptr;
@@ -395,11 +394,12 @@ fs::path home_dir() {
 std::string env_var(const char* name) {
   if (!name || !*name) return {};
 #ifdef _WIN32
-  char* buf = nullptr;
-  std::size_t len = 0;
-  if (_dupenv_s(&buf, &len, name) != 0 || !buf) return {};
-  std::string out(buf);
-  std::free(buf);
+  wchar_t* wbuf = nullptr;
+  std::size_t wlen = 0;
+  const std::wstring wname = utf8_to_wide(name);
+  if (_wdupenv_s(&wbuf, &wlen, wname.c_str()) != 0 || !wbuf) return {};
+  std::string out = wide_to_utf8(wbuf);
+  std::free(wbuf);
   return out;
 #else
   const char* val = std::getenv(name);

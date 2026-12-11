@@ -130,6 +130,30 @@ void check_nvidia_smi_csv_parser_fixtures() {
           "CSV parser extracted numeric process MiB: " + msg);
   require(msg.find("7777") != std::string::npos && msg.find("python.exe") != std::string::npos,
           "CSV parser tolerated WDDM [N/A] VRAM row: " + msg);
+#else
+  // On Windows, nvidia-smi outputs ANSI/GBK bytes for Chinese process names while tela runs with UTF-8 ACP.
+  // Verify short_path converts GBK/ANSI safely instead of throwing Win32 1113 in std::filesystem::path.
+  check::ScratchDir scratch("oom_smi_gbk");
+  const std::filesystem::path fake_smi = scratch.dir / "nvidia-smi.cmd";
+  {
+    std::ofstream out(fake_smi, std::ios::binary);
+    out << "@echo off\r\n"
+        << "echo %* | findstr /C:\"--query-gpu=\" >nul && (\r\n"
+        << "  echo 0, 00000000:01:00.0, GPU-fake-uuid, NVIDIA GeForce RTX 4060 Laptop GPU, 4096, 4096, 8192\r\n"
+        << "  exit /b 0\r\n"
+        << ")\r\n"
+        << "echo %* | findstr /C:\"--query-compute-apps=\" >nul && (\r\n"
+        << "  echo GPU-fake-uuid, 7777, C:\\Program Files\\\xd0\xa1\xb7\xea\xba\xefH3-tela Studio\\\xd0\xa1\xb7\xea\xba\xefH3-tela Studio.exe, 1024\r\n"
+        << "  exit /b 0\r\n"
+        << ")\r\n";
+  }
+  const std::string prev_path = h3::os::env_var("PATH");
+  check::EnvGuard path_guard("PATH", scratch.dir.string() + ";" + prev_path);
+  check::EnvGuard vis_guard("CUDA_VISIBLE_DEVICES", "");
+
+  const std::string msg = h3::oom_message(0, "gbk_csv");
+  require(msg.find("H3-tela Studio.exe") != std::string::npos,
+          "GBK nvidia-smi process name converted safely: " + msg);
 #endif
 }
 

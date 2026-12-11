@@ -896,11 +896,21 @@ void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes,
   const std::size_t budget = effective_budget_bytes(model, device, vram_budget_bytes);
   const std::size_t mapped = model.heap.mapped() + model.branch_heap.mapped();
   if (mapped + need_bytes + headroom_bytes <= budget) {
-    if (model.arena.capacity() > need_bytes) model.arena.release();
+    if (model.arena.capacity() > need_bytes) {
+      if (stream) gpu::sync_setup(stream);
+      if (model.graph_cache) model.graph_cache.reset();
+      model.arena.release();
+    }
     return;
   }
+  if (stream) gpu::sync_setup(stream);
+  if (model.graph_cache) model.graph_cache.reset();
+  plan::release_caches(model.plan);
   model.arena.release();
-  const std::size_t keep_budget_bytes = budget > need_bytes + headroom_bytes ? budget - need_bytes - headroom_bytes : 0;
+  const std::size_t budget_after = effective_budget_bytes(model, device, vram_budget_bytes);
+  if (mapped + need_bytes + headroom_bytes <= budget_after) return;
+  const std::size_t keep_budget_bytes =
+      budget_after > need_bytes + headroom_bytes ? budget_after - need_bytes - headroom_bytes : 0;
   bool evicted = false;
   if (model.branch_heap.mapped() > 0 && mapped > keep_budget_bytes && !model.branch_heap.is_parked())
     model.branch_heap.park(stream, HostPin::unpinned), evicted = true;
