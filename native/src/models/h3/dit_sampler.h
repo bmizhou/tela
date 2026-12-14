@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <filesystem>
 #include <span>
 #include <vector>
 
@@ -57,6 +58,7 @@ Request make_window_request(const Request& base, const ContextWindow& win);
 Request make_window_request(const Request& base, std::span<const ContextWindow> windows, int seq_steps);
 
 Result render_windowed(Model& model, const Request& base, std::span<const ContextWindow> windows,
-                       const plan::Settings& attention, cudaStream_t stream, int seq_steps);
+                       const plan::Settings& attention, cudaStream_t stream, int seq_steps,
+                       const std::filesystem::path& checkpoint_path = {});
 
 }

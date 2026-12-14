@@ -67,6 +67,7 @@ struct Options : engine::Options {
   int window_overlap = 0;
   bool is_window_rope_global = false;
   engine::WindowBlend window_blend{};
+  std::filesystem::path window_checkpoint;
   std::filesystem::path dwd_adapter;
   LatentUpscalerSpec latent_upscaler;
   int stop_after_step = 0;

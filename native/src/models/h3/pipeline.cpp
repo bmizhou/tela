@@ -928,7 +928,7 @@ class H3Pipeline final : public engine::Pipeline {
     model::Result dit_res =
         s.wplan.is_windowed()
             ? model::render_windowed(model_, s.wpacked.base_request, s.ctx_windows, win_attn, stream,
-                                     s.window_schedule.seq_steps)
+                                     s.window_schedule.seq_steps, options_.window_checkpoint)
             : model::render(model_, s.request, s.eff_attn, stream);
     out.sample_ms = since_ms(mark);
     if (hessian_cap) {

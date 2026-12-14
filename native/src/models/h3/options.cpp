@@ -280,6 +280,8 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     else fail(key, value, "wanted local or global");
   } else if (key == "window-blend") {
     apply_window_blend(options, key, value);
+  } else if (key == "window-checkpoint") {
+    set_opt_path(options.window_checkpoint, key, value);
   } else if (key == "audio") {
     apply_audio(options, key, value);
   } else if (key == "knots") {
@@ -448,6 +450,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"window-overlap", K::integer, H::allow},
       {"window-rope", K::text, H::allow},
       {"window-blend", K::text, H::allow},
+      {"window-checkpoint", K::text, H::allow},
       {"audio", K::text, H::allow},
       {"knots", K::text, H::allow},
       {"shift", K::text, H::allow},

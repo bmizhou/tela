@@ -15,8 +15,11 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <format>
+#include <fstream>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
@@ -25,6 +28,87 @@
 
 namespace h3::model {
 namespace {
+
+struct WindowCkptHeader {
+  char magic[12] = {'T', 'E', 'L', 'A', '_', 'W', 'C', 'K', 'P', 'T', '1', '\0'};
+  std::uint32_t phase = 1;
+  std::uint32_t done_wi = 0;
+  std::int32_t next_step = 0;
+  std::int32_t owned_v = 0;
+  std::int32_t owned_a = 0;
+  std::int32_t win_count = 0;
+  std::int32_t steps = 0;
+  std::int32_t seq_steps = 0;
+  std::int32_t video_t = 0;
+  std::int32_t video_h = 0;
+  std::int32_t video_w = 0;
+  std::int32_t audio_t = 0;
+  std::uint64_t v_floats = 0;
+  std::uint64_t a_floats = 0;
+};
+
+void save_window_ckpt(const std::filesystem::path& path, const WindowCkptHeader& hdr,
+                      const std::vector<float>& video, const std::vector<float>& audio) {
+  if (path.empty()) return;
+  std::error_code ec;
+  if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path(), ec);
+  const std::filesystem::path tmp(path.native() + std::filesystem::path::string_type(1, '.') +
+                                  std::filesystem::path("tmp").native());
+  {
+    std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+      log("window_ckpt", std::format("warning: failed to open {} for write", path.string()));
+      return;
+    }
+    ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    if (!video.empty()) ofs.write(reinterpret_cast<const char*>(video.data()), std::streamsize(video.size() * sizeof(float)));
+    if (!audio.empty()) ofs.write(reinterpret_cast<const char*>(audio.data()), std::streamsize(audio.size() * sizeof(float)));
+    ofs.flush();
+    if (!ofs) {
+      ofs.close();
+      std::filesystem::remove(tmp, ec);
+      log("window_ckpt", std::format("warning: failed to write {}", path.string()));
+      return;
+    }
+  }
+  std::filesystem::remove(path, ec);
+  ec.clear();
+  std::filesystem::rename(tmp, path, ec);
+  if (ec) {
+    std::filesystem::remove(tmp, ec);
+    log("window_ckpt", std::format("warning: failed to finalize {}: {}", path.string(), ec.message()));
+  }
+}
+
+bool load_window_ckpt(const std::filesystem::path& path, const WindowCkptHeader& expected,
+                      WindowCkptHeader& out_hdr, std::vector<float>& video, std::vector<float>& audio) {
+  if (path.empty()) return false;
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(path, ec)) return false;
+  const std::uintmax_t fsz = std::filesystem::file_size(path, ec);
+  if (ec) return false;
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs) return false;
+  WindowCkptHeader h{};
+  if (!ifs.read(reinterpret_cast<char*>(&h), sizeof(h))) return false;
+  if (std::memcmp(h.magic, expected.magic, sizeof(h.magic)) != 0) return false;
+  if (h.win_count != expected.win_count || h.steps != expected.steps || h.seq_steps != expected.seq_steps ||
+      h.video_t != expected.video_t || h.video_h != expected.video_h || h.video_w != expected.video_w ||
+      h.audio_t != expected.audio_t || h.v_floats != expected.v_floats || h.a_floats != expected.a_floats)
+    return false;
+  if (h.phase != 1 && h.phase != 2) return false;
+  const std::uint64_t need_bytes =
+      std::uint64_t(sizeof(h)) + h.v_floats * sizeof(float) + h.a_floats * sizeof(float);
+  if (fsz != need_bytes) return false;
+  std::vector<float> v(std::size_t(h.v_floats), 0.f);
+  std::vector<float> a(std::size_t(h.a_floats), 0.f);
+  if (!v.empty() && !ifs.read(reinterpret_cast<char*>(v.data()), std::streamsize(v.size() * sizeof(float)))) return false;
+  if (!a.empty() && !ifs.read(reinterpret_cast<char*>(a.data()), std::streamsize(a.size() * sizeof(float)))) return false;
+  out_hdr = h;
+  video = std::move(v);
+  audio = std::move(a);
+  return true;
+}
 
 void copy_video(const float* src, int src_t, int src_off, float* dst, int dst_t, int dst_off, int count, int hw) {
   if (count <= 0) return;
@@ -760,15 +844,19 @@ void run_phase1_steps(Model& model, const Request& base, const WindowContext& ct
 
 SeqState run_sequential_phase(Model& model, const Request& base, std::span<const ContextWindow> windows,
                               WindowContext& ctx, RestoreReblock& restore_reblock, QkvStatsBank& qkv_bank,
-                              WindowProgress& wp, Result& result, cudaStream_t stream) {
+                              WindowProgress& wp, Result& result, cudaStream_t stream,
+                              const std::filesystem::path& ckpt_path = {}, SeqState* resume_seq = nullptr,
+                              std::size_t start_wi = 0, int resume_owned_v = 0, int resume_owned_a = 0) {
   const Buffers& b = model.buffers;
   const bool need_step_noise = noise_count(base.sampler, base.sigmas) > 0;
   SeqStaging st(ctx.win_v_floats, ctx.win_a_floats, b.latents.mask != nullptr, ctx.has_video_mask,
                 ctx.audio_forced || ctx.has_audio_mask, ctx.tail_cond_v, ctx.tail_cond_a, need_step_noise);
   gpu::StreamSyncGuard stream_guard{stream};
 
-  SeqState out{std::vector<float>(ctx.total_v_floats, 0.f),
-               ctx.audio_forced ? base.clean_audio : std::vector<float>(ctx.total_a_floats, 0.f)};
+  SeqState out = resume_seq
+                     ? std::move(*resume_seq)
+                     : SeqState{std::vector<float>(ctx.total_v_floats, 0.f),
+                                ctx.audio_forced ? base.clean_audio : std::vector<float>(ctx.total_a_floats, 0.f)};
   const bool defer = !wp.has_step_x0();
   std::vector<gpu::Event> marks;
   marks.reserve(std::size_t(defer ? ctx.seq_steps + 1 : 2));
@@ -778,9 +866,12 @@ SeqState run_sequential_phase(Model& model, const Request& base, std::span<const
   const bool use_p1_reblock = ctx.win_attn.variant == plan::Variant::spark && restore_reblock.phase1 != nullptr &&
                               ctx.seq_evals >= spark_warmup + 2;
   std::pair<PinSpan, PinSpan> prev_mask_sig{};
-  int owned_v = 0, owned_a = 0;
+  int owned_v = resume_owned_v, owned_a = resume_owned_a;
+  if (start_wi > 0) {
+    log("window_resume", std::format("phase=seq skipped_windows={}/{}", start_wi, windows.size()));
+  }
 
-  for (std::size_t wi = 0; wi < windows.size(); ++wi) {
+  for (std::size_t wi = start_wi; wi < windows.size(); ++wi) {
     const ContextWindow& win = windows[wi];
     model.buffers.qkv_stats_valid.fill(false);
     activate_window(model, windows, ctx, wi, stream, true);
@@ -831,6 +922,25 @@ SeqState run_sequential_phase(Model& model, const Request& base, std::span<const
       copy_audio(st.x_a, own_a, 0, out.audio.data(), base.audio_t, win.audio_begin + commit_a, own_a);
     owned_v = std::max(owned_v, win.video_begin + ctx.win_t);
     owned_a = std::max(owned_a, win.audio_begin + ctx.win_audio_t);
+    if (!ckpt_path.empty()) {
+      WindowCkptHeader hdr{};
+      hdr.phase = (wi + 1 == windows.size() && ctx.seq_steps < ctx.steps) ? 2u : 1u;
+      hdr.done_wi = static_cast<std::uint32_t>(wi + 1);
+      hdr.next_step = ctx.seq_steps;
+      hdr.owned_v = owned_v;
+      hdr.owned_a = owned_a;
+      hdr.win_count = int(windows.size());
+      hdr.steps = ctx.steps;
+      hdr.seq_steps = ctx.seq_steps;
+      hdr.video_t = base.video_t;
+      hdr.video_h = base.video_h;
+      hdr.video_w = base.video_w;
+      hdr.audio_t = base.audio_t;
+      hdr.v_floats = out.video.size();
+      hdr.a_floats = out.audio.size();
+      save_window_ckpt(ckpt_path, hdr, out.video, out.audio);
+      log("window_ckpt", std::format("phase=seq saved_window={}/{}", wi + 1, windows.size()));
+    }
   }
   stream_guard.dismiss();
   return out;
@@ -1007,7 +1117,8 @@ void stage_joint_window(const Buffers& b, const Request& base, const WindowConte
 
 void run_joint_phase(Model& model, const Request& base, std::span<const ContextWindow> windows, WindowContext& ctx,
                      RestoreReblock& restore_reblock, QkvStatsBank& qkv_bank, WindowProgress& wp,
-                     std::vector<float>& x_video, std::vector<float>& x_audio, Result& result, cudaStream_t stream) {
+                     std::vector<float>& x_video, std::vector<float>& x_audio, Result& result, cudaStream_t stream,
+                     const std::filesystem::path& ckpt_path = {}, int start_step = -1) {
   const Buffers& b = model.buffers;
   Latents phase2_latents = b.latents;
   if (ctx.phase2_disable_mask) phase2_latents.mask = nullptr;
@@ -1093,8 +1204,15 @@ void run_joint_phase(Model& model, const Request& base, std::span<const ContextW
     normalize_windowed_output(base, ctx, ev.step, acc_video, acc_audio, w_video, w_audio);
   };
 
+  const int eff_start = (start_step > ctx.seq_steps) ? std::min(start_step, ctx.steps) : ctx.seq_steps;
   int eval_idx = ctx.seq_evals;
-  for (int step = ctx.seq_steps; step < ctx.steps; ++step) {
+  for (int s = ctx.seq_steps; s < eff_start; ++s) {
+    eval_idx += has_substep(base.sampler, base.sigmas, s) ? 2 : 1;
+  }
+  if (eff_start > ctx.seq_steps) {
+    log("window_resume", std::format("phase=joint skipped_steps={}/{}", eff_start, ctx.steps));
+  }
+  for (int step = eff_start; step < ctx.steps; ++step) {
     perf::Range nvtx_step("dit_step");
     const auto step_t0 = std::chrono::steady_clock::now();
     const bool sub = has_substep(base.sampler, base.sigmas, step);
@@ -1123,6 +1241,25 @@ void run_joint_phase(Model& model, const Request& base, std::span<const ContextW
     wp.emit_step_x0(done_unit, acc_video.data(), false, base.video_t, base.video_h, base.video_w, ms, stream);
     log("window_step", std::format("phase=joint step={}/{} windows={} ms={:.1f} seam_l1_mean={:.4f} seam_l1_max={:.4f}",
                                    step + 1, ctx.steps, windows.size(), ms, seam_pairs ? seam_sum / seam_pairs : 0.0, seam_max));
+    if (!ckpt_path.empty()) {
+      WindowCkptHeader hdr{};
+      hdr.phase = 2u;
+      hdr.done_wi = static_cast<std::uint32_t>(windows.size());
+      hdr.next_step = step + 1;
+      hdr.owned_v = base.video_t;
+      hdr.owned_a = base.audio_t;
+      hdr.win_count = int(windows.size());
+      hdr.steps = ctx.steps;
+      hdr.seq_steps = ctx.seq_steps;
+      hdr.video_t = base.video_t;
+      hdr.video_h = base.video_h;
+      hdr.video_w = base.video_w;
+      hdr.audio_t = base.audio_t;
+      hdr.v_floats = x_video.size();
+      hdr.a_floats = x_audio.size();
+      save_window_ckpt(ckpt_path, hdr, x_video, x_audio);
+      log("window_ckpt", std::format("phase=joint saved_step={}/{}", step + 1, ctx.steps));
+    }
   }
   gpu::sync_download(stream);
   stream_guard.dismiss();
@@ -1197,7 +1334,8 @@ Request make_window_request(const Request& base, std::span<const ContextWindow> 
 }
 
 Result render_windowed(Model& model, const Request& base, std::span<const ContextWindow> windows,
-                       const plan::Settings& attention, cudaStream_t stream, int seq_steps) {
+                       const plan::Settings& attention, cudaStream_t stream, int seq_steps,
+                       const std::filesystem::path& checkpoint_path) {
   if (windows.empty()) throw std::runtime_error("sampler: render_windowed requires at least one window");
   if (!base.control_latent.empty())
     throw std::runtime_error("sampler: render_windowed does not support --controlnet yet; use --window-frames 0 or lower --frames/--size");
@@ -1230,22 +1368,68 @@ Result render_windowed(Model& model, const Request& base, std::span<const Contex
   Result result;
   result.refiner_ms = ctx.refiner_ms;
   std::vector<float> x_video, x_audio;
-  if (seq_steps > 0) {
-    SeqState seq = run_sequential_phase(model, base, windows, ctx, restore_reblock, qkv_bank, wp, result, stream);
-    x_video = std::move(seq.video);
-    x_audio = std::move(seq.audio);
-  } else {
-    x_video = base.video;
-    x_audio = base.audio;
+
+  WindowCkptHeader expected_hdr{};
+  expected_hdr.win_count = int(windows.size());
+  expected_hdr.steps = ctx.steps;
+  expected_hdr.seq_steps = ctx.seq_steps;
+  expected_hdr.video_t = base.video_t;
+  expected_hdr.video_h = base.video_h;
+  expected_hdr.video_w = base.video_w;
+  expected_hdr.audio_t = base.audio_t;
+  expected_hdr.v_floats = ctx.total_v_floats;
+  expected_hdr.a_floats = ctx.audio_forced ? base.clean_audio.size() : ctx.total_a_floats;
+
+  WindowCkptHeader loaded_hdr{};
+  std::vector<float> loaded_v, loaded_a;
+  const bool has_ckpt = !checkpoint_path.empty() && load_window_ckpt(checkpoint_path, expected_hdr, loaded_hdr, loaded_v, loaded_a);
+  if (!checkpoint_path.empty() && !has_ckpt && std::filesystem::exists(checkpoint_path)) {
+    log("window_resume", std::format("warning: ignoring mismatched or incomplete checkpoint {}", checkpoint_path.string()));
   }
-  if (seq_steps < ctx.steps) {
+
+  int start_joint_step = ctx.seq_steps;
+  if (seq_steps > 0) {
+    if (has_ckpt && loaded_hdr.phase == 2 && loaded_hdr.done_wi >= windows.size()) {
+      x_video = std::move(loaded_v);
+      x_audio = std::move(loaded_a);
+      start_joint_step = std::clamp(loaded_hdr.next_step, ctx.seq_steps, ctx.steps);
+      log("window_resume", std::format("phase=seq skipped_all windows={}", windows.size()));
+    } else if (has_ckpt && loaded_hdr.phase == 1 && loaded_hdr.done_wi > 0 && loaded_hdr.done_wi <= windows.size()) {
+      SeqState resume_st{std::move(loaded_v), std::move(loaded_a)};
+      SeqState seq = run_sequential_phase(model, base, windows, ctx, restore_reblock, qkv_bank, wp, result, stream,
+                                          checkpoint_path, &resume_st, std::size_t(loaded_hdr.done_wi),
+                                          loaded_hdr.owned_v, loaded_hdr.owned_a);
+      x_video = std::move(seq.video);
+      x_audio = std::move(seq.audio);
+    } else {
+      SeqState seq = run_sequential_phase(model, base, windows, ctx, restore_reblock, qkv_bank, wp, result, stream,
+                                          checkpoint_path);
+      x_video = std::move(seq.video);
+      x_audio = std::move(seq.audio);
+    }
+  } else {
+    if (has_ckpt && loaded_hdr.phase == 2) {
+      x_video = std::move(loaded_v);
+      x_audio = std::move(loaded_a);
+      start_joint_step = std::clamp(loaded_hdr.next_step, 0, ctx.steps);
+    } else {
+      x_video = base.video;
+      x_audio = base.audio;
+    }
+  }
+  if (seq_steps < ctx.steps && start_joint_step < ctx.steps) {
     prepare_phase2_state(model, base, windows, ctx, restore_reblock, stream);
-    run_joint_phase(model, base, windows, ctx, restore_reblock, qkv_bank, wp, x_video, x_audio, result, stream);
+    run_joint_phase(model, base, windows, ctx, restore_reblock, qkv_bank, wp, x_video, x_audio, result, stream,
+                    checkpoint_path, start_joint_step);
   }
 
   plan::sync(model.plan);
   if (model.ref_lora) model.ref_lora->sync();
   gpu::sync_download(stream);
+  if (!checkpoint_path.empty()) {
+    std::error_code ec;
+    std::filesystem::remove(checkpoint_path, ec);
+  }
   result.video = std::move(x_video);
   result.audio = std::move(x_audio);
   return result;
