@@ -10,7 +10,7 @@
 #include <cstddef>
 #include <vector>
 
-namespace h3::model::detail {
+namespace tela::model::detail {
 
 struct RefinerStageLayout {
   std::size_t n1_bytes = 0;
@@ -64,6 +64,10 @@ bool is_all(const std::vector<float>& values, float value);
 
 inline bool is_audio_forced(const Request& request) noexcept {
   return !request.mask_audio.empty() && is_all(request.mask_audio, 0.f);
+}
+
+inline bool is_video_locked(const Request& request) noexcept {
+  return !request.mask_video.empty() && is_all(request.mask_video, 0.f);
 }
 
 inline bool has_partial_audio_mask(const Request& request, std::size_t expected_floats) noexcept {

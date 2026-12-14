@@ -14,10 +14,10 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::linear::w4a8_signmag {
+namespace tela::linear::w4a8_signmag {
 namespace {
 
-using namespace h3::kernels;
+using namespace tela::kernels;
 
 constexpr int k_tn = 128;
 constexpr int k_bk = 128;
@@ -118,9 +118,6 @@ __global__ void __launch_bounds__(k_nt, 2) signmag_gemm_kernel(const GemmParams 
   const int n_ks = g.padded_k / k_bk;
   const int code_row_bytes = g.padded_k >> 1;
   const int gs_row_bytes = g.padded_k >> 4;
-  const std::size_t rank_q_stride = static_cast<std::size_t>(g.m) * g.padded_k;
-  const std::size_t rank_w_stride = static_cast<std::size_t>(g.total_n) * code_row_bytes;
-  const std::size_t rank_gs_stride = static_cast<std::size_t>(g.total_n) * gs_row_bytes;
 
   // (kk*2 + (lane>>4)) ^ (row&7) == ((lane>>4) ^ (row&7)) ^ (kk*2): disjoint bit 0 and bits 2:1.
   const std::uint32_t a_off0 = static_cast<std::uint32_t>(2 * swizzle_chunk<8>(lane & 15, lane >> 4));
@@ -140,17 +137,17 @@ __global__ void __launch_bounds__(k_nt, 2) signmag_gemm_kernel(const GemmParams 
     }
   }
 
-  const bool dst_u32_ok = ((g.total_n & 1) == 0) && ((reinterpret_cast<std::uintptr_t>(g.y) & 3u) == 0u);
+  const std::int8_t* q_rank = g.q_a;
+  const std::uint8_t* w_rank = g.packed;
+  const std::uint8_t* gs_rank = g.group_scale;
+  const std::size_t q_rank_stride = static_cast<std::size_t>(g.m) * g.padded_k;
+  const std::size_t w_rank_stride = static_cast<std::size_t>(g.total_n) * code_row_bytes;
+  const std::size_t gs_rank_stride = static_cast<std::size_t>(g.total_n) * gs_row_bytes;
   const int ranks_n = k_row_sharded ? g.r_count : 1;
   for (int r_idx = 0; r_idx < ranks_n; ++r_idx) {
     if constexpr (k_row_sharded) {
       if (r_idx > 0) __syncthreads();
     }
-    const std::int8_t* q_rank = g.q_a + static_cast<std::size_t>(r_idx) * rank_q_stride;
-    const float* rs_rank = g.row_scale + static_cast<std::size_t>(r_idx) * g.m;
-    const std::uint8_t* w_rank = g.packed + static_cast<std::size_t>(r_idx) * rank_w_stride;
-    const std::uint8_t* gs_rank = g.group_scale + static_cast<std::size_t>(r_idx) * rank_gs_stride;
-    const float* cs_rank = g.channel_scale + static_cast<std::size_t>(r_idx) * g.total_n;
 
     auto load_stage = [&](int stage, int ks) {
       const std::uint32_t a_base = smem_addr(a_smem[stage]);
@@ -241,6 +238,8 @@ __global__ void __launch_bounds__(k_nt, 2) signmag_gemm_kernel(const GemmParams 
       if (ks + 1 < n_ks) __syncthreads();
     }
 
+    const float* cs_rank = g.channel_scale + static_cast<std::size_t>(r_idx) * g.total_n;
+    const float* rs_rank = g.row_scale + static_cast<std::size_t>(r_idx) * g.m;
     float cs[2][2];
 #pragma unroll
     for (int nt = 0; nt < 2; ++nt) {
@@ -266,20 +265,23 @@ __global__ void __launch_bounds__(k_nt, 2) signmag_gemm_kernel(const GemmParams 
                                                        out_acc[acc_mt][nt][2 * half + 1]);
           if (!k_row_sharded || r_idx + 1 == ranks_n) {
             store_bf16_pair(g.y + static_cast<std::size_t>(row) * g.total_n + col0, col0, g.total_n, v.x, v.y,
-                            dst_u32_ok);
+                            ((g.total_n & 1) == 0) && ((reinterpret_cast<std::uintptr_t>(g.y) & 3u) == 0u));
           }
         }
       }
     }
+    q_rank += q_rank_stride;
+    w_rank += w_rank_stride;
+    gs_rank += gs_rank_stride;
   }
 }
 
 template <bool k_row_sharded>
 void launch_gemm_tile(const GemmParams& g, cudaStream_t stream) {
-  const unsigned grid_x = static_cast<unsigned>(h3::div_up(g.total_n, k_tn));
+  const unsigned grid_x = static_cast<unsigned>(tela::div_up(g.total_n, k_tn));
   const int tm = g.m <= 32 ? 32 : 64;
-  const unsigned grid_y = static_cast<unsigned>(h3::div_up(g.m, tm));
-  H3_CHECK(grid_y <= 65535u, "w4a8_signmag::multiply: GEMM grid.y exceeds 65535");
+  const unsigned grid_y = static_cast<unsigned>(tela::div_up(g.m, tm));
+  TELA_CHECK(grid_y <= 65535u, "w4a8_signmag::multiply: GEMM grid.y exceeds 65535");
   const dim3 grid(grid_x, grid_y);
   if (tm == 32) {
     signmag_gemm_kernel<32, k_row_sharded><<<grid, k_nt, 0, stream>>>(g);
@@ -301,23 +303,23 @@ std::size_t workspace_bytes(int m, const Weight& w) noexcept {
 }
 
 void multiply(const __nv_bfloat16* x, int m, const Weight& w, __nv_bfloat16* y, void* workspace, cudaStream_t stream) {
-  H3_CHECK(m >= 0, "w4a8_signmag::multiply: negative m");
-  H3_CHECK(w.rows > 0 && w.cols > 0 && w.num_ranks > 0, "w4a8_signmag::multiply: invalid weight dims");
-  const int padded_cols = w.padded_cols > 0 ? w.padded_cols : h3::round_up(w.cols, 128);
-  H3_CHECK(padded_cols >= w.cols && (padded_cols % 128) == 0, "w4a8_signmag::multiply: invalid padded_cols");
+  TELA_CHECK(m >= 0, "w4a8_signmag::multiply: negative m");
+  TELA_CHECK(w.rows > 0 && w.cols > 0 && w.num_ranks > 0, "w4a8_signmag::multiply: invalid weight dims");
+  const int padded_cols = w.padded_cols > 0 ? w.padded_cols : tela::round_up(w.cols, 128);
+  TELA_CHECK(padded_cols >= w.cols && (padded_cols % 128) == 0, "w4a8_signmag::multiply: invalid padded_cols");
   if (m == 0) return;
 
-  H3_CHECK(x != nullptr && y != nullptr && workspace != nullptr && w.packed != nullptr && w.group_scale != nullptr &&
+  TELA_CHECK(x != nullptr && y != nullptr && workspace != nullptr && w.packed != nullptr && w.group_scale != nullptr &&
                w.channel_scale != nullptr && w.inv_smooth != nullptr,
            "w4a8_signmag::multiply: null pointer");
-  H3_CHECK((reinterpret_cast<std::uintptr_t>(w.packed) & 15u) == 0u &&
+  TELA_CHECK((reinterpret_cast<std::uintptr_t>(w.packed) & 15u) == 0u &&
                (reinterpret_cast<std::uintptr_t>(w.group_scale) & 7u) == 0u &&
                (reinterpret_cast<std::uintptr_t>(workspace) & 15u) == 0u,
            "w4a8_signmag::multiply: unaligned weight or workspace pointer");
 
   const int r_count = w.num_ranks;
   const int q_ranks = w.row_sharded ? r_count : 1;
-  H3_CHECK(static_cast<unsigned>(q_ranks) <= 65535u, "w4a8_signmag::multiply: quantize grid.y exceeds 65535");
+  TELA_CHECK(static_cast<unsigned>(q_ranks) <= 65535u, "w4a8_signmag::multiply: quantize grid.y exceeds 65535");
 
   const int x_row_stride = w.row_sharded ? (r_count * w.cols) : w.cols;
   const int total_n = w.row_sharded ? w.rows : (r_count * w.rows);
@@ -332,11 +334,11 @@ void multiply(const __nv_bfloat16* x, int m, const Weight& w, __nv_bfloat16* y, 
   const std::size_t gs_bytes = static_cast<std::size_t>(r_count) * w.rows * gs_row_bytes;
   const std::size_t cs_bytes = static_cast<std::size_t>(r_count) * w.rows * sizeof(float);
   const std::size_t inv_bytes = static_cast<std::size_t>(q_ranks) * padded_cols * sizeof(float);
-  H3_CHECK(!h3::overlaps(y, y_bytes, x, x_bytes) && !h3::overlaps(y, y_bytes, workspace, ws_bytes) &&
-               !h3::overlaps(y, y_bytes, w.packed, packed_bytes) && !h3::overlaps(y, y_bytes, w.group_scale, gs_bytes) &&
-               !h3::overlaps(y, y_bytes, w.channel_scale, cs_bytes) && !h3::overlaps(y, y_bytes, w.inv_smooth, inv_bytes) &&
-               !h3::overlaps(workspace, ws_bytes, x, x_bytes) &&
-               !h3::overlaps(workspace, ws_bytes, w.inv_smooth, inv_bytes),
+  TELA_CHECK(!tela::overlaps(y, y_bytes, x, x_bytes) && !tela::overlaps(y, y_bytes, workspace, ws_bytes) &&
+               !tela::overlaps(y, y_bytes, w.packed, packed_bytes) && !tela::overlaps(y, y_bytes, w.group_scale, gs_bytes) &&
+               !tela::overlaps(y, y_bytes, w.channel_scale, cs_bytes) && !tela::overlaps(y, y_bytes, w.inv_smooth, inv_bytes) &&
+               !tela::overlaps(workspace, ws_bytes, x, x_bytes) &&
+               !tela::overlaps(workspace, ws_bytes, w.inv_smooth, inv_bytes),
            "w4a8_signmag::multiply: output or workspace overlaps input or weight");
 
   const std::size_t q_bytes = signmag_q_bytes(static_cast<std::size_t>(m), padded_cols, q_ranks);

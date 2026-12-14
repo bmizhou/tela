@@ -6,12 +6,12 @@
 #include "kernels/common/convert.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/launch.cuh"
-#include "kernels/common/reduce.cuh"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::models::seedvr2::vae_ops {
+namespace tela::models::seedvr2::vae_ops {
 namespace {
 
 constexpr int k_threads = 256;
@@ -241,136 +241,11 @@ __global__ void collapse_t1_kernel(const __nv_bfloat16* __restrict__ w0, const _
   if (i < elems) out[i] = from_f32<__nv_bfloat16>(to_f32(w0[i]) + to_f32(w1[i]) + to_f32(w2[i]));
 }
 
-// Single-pass register-resident online softmax for cols <= 4096 (16 floats/thread at 256 threads).
-template <bool SingleBlock>
-__global__ void __launch_bounds__(k_threads, 4)
-    online_softmax_block_reg_kernel(const float* __restrict__ scores, __nv_bfloat16* __restrict__ probs,
-                                    float* __restrict__ row_max, float* __restrict__ row_sum,
-                                    float* __restrict__ row_alpha, int cols, float scale, bool first_block) {
-  constexpr int k_max_vecs = 4;
-  const int row = int(blockIdx.x);
-  const int tid = int(threadIdx.x);
-  const float* src = scores + std::size_t(row) * cols;
-  __nv_bfloat16* dst = probs + std::size_t(row) * cols;
-
-  float4 vals[k_max_vecs];
-  const int n_vec4 = cols >> 2;
-  float local_max = -1e30f;
-#pragma unroll
-  for (int i = 0; i < k_max_vecs; ++i) {
-    const int v = tid + i * k_threads;
-    if (v < n_vec4) {
-      float4 s = reinterpret_cast<const float4*>(src)[v];
-      s.x *= scale;
-      s.y *= scale;
-      s.z *= scale;
-      s.w *= scale;
-      vals[i] = s;
-      local_max = fmaxf(local_max, fmaxf(fmaxf(s.x, s.y), fmaxf(s.z, s.w)));
-    }
-  }
-  const int tail_start = n_vec4 << 2;
-  float tail_v = -1e30f;
-  const bool has_tail = (tail_start + tid < cols);
-  if (has_tail) {
-    tail_v = src[tail_start + tid] * scale;
-    local_max = fmaxf(local_max, tail_v);
-  }
-
-  __shared__ float s_buf[k_threads / 32];
-  const float tile_max = kernels::block_reduce_max<k_threads>(local_max, s_buf);
-  const float prev_max = (SingleBlock || first_block) ? -1e30f : row_max[row];
-  const float new_max = fmaxf(prev_max, tile_max);
-  const float alpha = (SingleBlock || first_block) ? 0.0f : __expf(prev_max - new_max);
-
-  float local_sum = 0.0f;
-#pragma unroll
-  for (int i = 0; i < k_max_vecs; ++i) {
-    const int v = tid + i * k_threads;
-    if (v < n_vec4) {
-      float4 s = vals[i];
-      s.x = __expf(s.x - new_max);
-      s.y = __expf(s.y - new_max);
-      s.z = __expf(s.z - new_max);
-      s.w = __expf(s.w - new_max);
-      vals[i] = s;
-      local_sum += (s.x + s.y) + (s.z + s.w);
-    }
-  }
-  if (has_tail) {
-    tail_v = __expf(tail_v - new_max);
-    local_sum += tail_v;
-  }
-
-  const float tile_sum = kernels::block_reduce_sum<k_threads>(local_sum, s_buf);
-  const float inv = SingleBlock ? (1.0f / fmaxf(tile_sum, 1e-30f)) : 1.0f;
-
-  if constexpr (!SingleBlock) {
-    if (tid == 0) {
-      const float prev_sum = first_block ? 0.0f : row_sum[row];
-      row_max[row] = new_max;
-      row_sum[row] = prev_sum * alpha + tile_sum;
-      row_alpha[row] = alpha;
-    }
-  }
-
-#pragma unroll
-  for (int i = 0; i < k_max_vecs; ++i) {
-    const int v = tid + i * k_threads;
-    if (v < n_vec4) {
-      const float4 s = vals[i];
-      uint2 out2;
-      const __nv_bfloat162 a = __floats2bfloat162_rn(s.x * inv, s.y * inv);
-      const __nv_bfloat162 b = __floats2bfloat162_rn(s.z * inv, s.w * inv);
-      out2.x = *reinterpret_cast<const std::uint32_t*>(&a);
-      out2.y = *reinterpret_cast<const std::uint32_t*>(&b);
-      reinterpret_cast<uint2*>(dst)[v] = out2;
-    }
-  }
-  if (has_tail) {
-    dst[tail_start + tid] = from_f32<__nv_bfloat16>(tail_v * inv);
-  }
-}
-
-__global__ void __launch_bounds__(k_threads)
-    online_attn_accum_vec4_kernel(float4* __restrict__ acc, const float4* __restrict__ pv,
-                                  const float* __restrict__ row_alpha, int rows, int c_vec4, bool first_block) {
-  const std::size_t total = std::size_t(rows) * c_vec4;
-  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= total) return;
-  const float4 p = pv[idx];
-  if (first_block) {
-    acc[idx] = p;
-  } else {
-    const int row = int(idx / c_vec4);
-    const float a = __ldg(&row_alpha[row]);
-    const float4 cur = acc[idx];
-    acc[idx] = make_float4(fmaf(cur.x, a, p.x), fmaf(cur.y, a, p.y), fmaf(cur.z, a, p.z), fmaf(cur.w, a, p.w));
-  }
-}
-
-__global__ void __launch_bounds__(k_threads)
-    online_attn_finalize_vec4_kernel(const float4* __restrict__ acc, const float* __restrict__ row_sum,
-                                     uint2* __restrict__ out, int rows, int c_vec4) {
-  const std::size_t total = std::size_t(rows) * c_vec4;
-  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= total) return;
-  const int row = int(idx / c_vec4);
-  const float inv = 1.0f / fmaxf(__ldg(&row_sum[row]), 1e-30f);
-  const float4 cur = acc[idx];
-  uint2 res;
-  const __nv_bfloat162 a = __floats2bfloat162_rn(cur.x * inv, cur.y * inv);
-  const __nv_bfloat162 b = __floats2bfloat162_rn(cur.z * inv, cur.w * inv);
-  res.x = *reinterpret_cast<const std::uint32_t*>(&a);
-  res.y = *reinterpret_cast<const std::uint32_t*>(&b);
-  out[idx] = res;
-}
-
 }
 
 void rgb_u8_to_bf16_pad(const std::uint8_t* rgb_u8, __nv_bfloat16* out_bf16, int t_in, int h_in, int w_in, int t_pad,
                         int h_pad, int w_pad, cudaStream_t stream) {
-  H3_CHECK(rgb_u8 && out_bf16 && t_in > 0 && h_in > 0 && w_in > 0 && t_pad >= t_in && h_pad >= h_in && w_pad >= w_in,
+  TELA_CHECK(rgb_u8 && out_bf16 && t_in > 0 && h_in > 0 && w_in > 0 && t_pad >= t_in && h_pad >= h_in && w_pad >= w_in,
            "seedvr2::rgb_u8_to_bf16_pad: invalid args");
   const std::size_t total = std::size_t(t_pad) * h_pad * w_pad * 3;
   rgb_u8_to_bf16_pad_kernel<<<blocks_for(total, k_threads), k_threads, 0, stream>>>(
@@ -380,7 +255,7 @@ void rgb_u8_to_bf16_pad(const std::uint8_t* rgb_u8, __nv_bfloat16* out_bf16, int
 
 void rgb_u8_to_f32_norm(const std::uint8_t* rgb_u8, float* out_f32, std::size_t count, cudaStream_t stream) {
   if (count == 0) return;
-  H3_CHECK(rgb_u8 && out_f32, "seedvr2::rgb_u8_to_f32_norm: null pointer");
+  TELA_CHECK(rgb_u8 && out_f32, "seedvr2::rgb_u8_to_f32_norm: null pointer");
   if ((count & 3u) == 0 && kernels::is_aligned16(out_f32) && (reinterpret_cast<std::uintptr_t>(rgb_u8) & 3u) == 0) {
     const std::size_t n4 = count >> 2;
     rgb_u8_to_f32_norm_vec4_kernel<<<blocks_for(n4, k_threads), k_threads, 0, stream>>>(
@@ -393,7 +268,7 @@ void rgb_u8_to_f32_norm(const std::uint8_t* rgb_u8, float* out_f32, std::size_t 
 
 void bf16_to_f32_crop(const __nv_bfloat16* in_bf16, float* out_f32, int t_out, int h_pad, int w_pad, int h_out,
                       int w_out, cudaStream_t stream) {
-  H3_CHECK(in_bf16 && out_f32 && t_out > 0 && h_out > 0 && w_out > 0 && h_pad >= h_out && w_pad >= w_out,
+  TELA_CHECK(in_bf16 && out_f32 && t_out > 0 && h_out > 0 && w_out > 0 && h_pad >= h_out && w_pad >= w_out,
            "seedvr2::bf16_to_f32_crop: invalid args");
   const std::size_t total = std::size_t(t_out) * h_out * w_out * 3;
   if (h_pad == h_out && w_pad == w_out && (total & 3u) == 0 && kernels::is_aligned8(in_bf16) &&
@@ -410,7 +285,7 @@ void bf16_to_f32_crop(const __nv_bfloat16* in_bf16, float* out_f32, int t_out, i
 
 void f32_to_rgb_u8(const float* in_f32, std::uint8_t* out_u8, int t, int h_in, int w_in, int h_out, int w_out,
                    cudaStream_t stream) {
-  H3_CHECK(in_f32 && out_u8 && t > 0 && h_out > 0 && w_out > 0 && h_in >= h_out && w_in >= w_out,
+  TELA_CHECK(in_f32 && out_u8 && t > 0 && h_out > 0 && w_out > 0 && h_in >= h_out && w_in >= w_out,
            "seedvr2::f32_to_rgb_u8: invalid args");
   const std::size_t total = std::size_t(t) * h_out * w_out * 3;
   if (h_in == h_out && w_in == w_out && (total & 3u) == 0 && kernels::is_aligned16(in_f32) &&
@@ -427,7 +302,7 @@ void f32_to_rgb_u8(const float* in_f32, std::uint8_t* out_u8, int t, int h_in, i
 
 void split_latent_mean_scale(const __nv_bfloat16* enc_out_ndhwc, float* lat_cthw, int t_lat, int h_lat, int w_lat,
                              float scale, cudaStream_t stream) {
-  H3_CHECK(enc_out_ndhwc && lat_cthw && t_lat > 0 && h_lat > 0 && w_lat > 0,
+  TELA_CHECK(enc_out_ndhwc && lat_cthw && t_lat > 0 && h_lat > 0 && w_lat > 0,
            "seedvr2::split_latent_mean_scale: invalid args");
   const std::size_t total = std::size_t(16) * t_lat * h_lat * w_lat;
   split_latent_mean_scale_kernel<<<blocks_for(total, k_threads), k_threads, 0, stream>>>(
@@ -437,7 +312,7 @@ void split_latent_mean_scale(const __nv_bfloat16* enc_out_ndhwc, float* lat_cthw
 
 void unscale_latent_to_ndhwc(const float* lat_cthw, __nv_bfloat16* dst_ndhwc, int t_lat, int h_lat, int w_lat,
                              float inv_scale, cudaStream_t stream) {
-  H3_CHECK(lat_cthw && dst_ndhwc && t_lat > 0 && h_lat > 0 && w_lat > 0,
+  TELA_CHECK(lat_cthw && dst_ndhwc && t_lat > 0 && h_lat > 0 && w_lat > 0,
            "seedvr2::unscale_latent_to_ndhwc: invalid args");
   const std::size_t total = std::size_t(t_lat) * h_lat * w_lat * 16;
   unscale_latent_to_ndhwc_kernel<<<blocks_for(total, k_threads), k_threads, 0, stream>>>(
@@ -447,10 +322,10 @@ void unscale_latent_to_ndhwc(const float* lat_cthw, __nv_bfloat16* dst_ndhwc, in
 
 void pixel_shuffle_3d(const __nv_bfloat16* src, __nv_bfloat16* dst, int frames, int h, int w, int channels,
                       int temporal_ratio, bool drop_head, cudaStream_t stream) {
-  H3_CHECK(src && dst && frames > 0 && h > 0 && w > 0 && channels > 0 && (temporal_ratio == 1 || temporal_ratio == 2),
+  TELA_CHECK(src && dst && frames > 0 && h > 0 && w > 0 && channels > 0 && (temporal_ratio == 1 || temporal_ratio == 2),
            "seedvr2::pixel_shuffle_3d: invalid args");
   const int frames_out = frames * temporal_ratio - (temporal_ratio == 2 && drop_head ? 1 : 0);
-  H3_CHECK(frames_out > 0, "seedvr2::pixel_shuffle_3d: non-positive frames_out");
+  TELA_CHECK(frames_out > 0, "seedvr2::pixel_shuffle_3d: non-positive frames_out");
   const bool drop = (temporal_ratio == 2 && drop_head);
   if ((channels & 7) == 0 && kernels::is_aligned16(src) && kernels::is_aligned16(dst) && (h << 1) <= 65535 &&
       frames_out <= 65535) {
@@ -470,52 +345,9 @@ void pixel_shuffle_3d(const __nv_bfloat16* src, __nv_bfloat16* dst, int frames, 
 
 void collapse_temporal_weights_t1(const __nv_bfloat16* w_3d, __nv_bfloat16* w_2d, std::size_t elems_per_dt,
                                   cudaStream_t stream) {
-  H3_CHECK(w_3d && w_2d && elems_per_dt > 0, "seedvr2::collapse_temporal_weights_t1: invalid args");
+  TELA_CHECK(w_3d && w_2d && elems_per_dt > 0, "seedvr2::collapse_temporal_weights_t1: invalid args");
   collapse_t1_kernel<<<blocks_for(elems_per_dt, k_threads), k_threads, 0, stream>>>(
       w_3d, w_3d + elems_per_dt, w_3d + 2 * elems_per_dt, w_2d, elems_per_dt);
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void online_softmax_block_f32_to_bf16(const float* scores, __nv_bfloat16* probs, float* row_max, float* row_sum,
-                                      float* row_alpha, int rows, int cols, float scale, bool first_block,
-                                      bool single_block, cudaStream_t stream) {
-  H3_CHECK(scores && probs && rows > 0 && cols > 0 && cols <= 4096,
-           "seedvr2::online_softmax_block_f32_to_bf16: invalid args");
-  H3_CHECK(kernels::is_aligned16(scores) && kernels::is_aligned8(probs),
-           "seedvr2::online_softmax_block_f32_to_bf16: alignment required");
-  if (single_block) {
-    online_softmax_block_reg_kernel<true><<<static_cast<unsigned>(rows), k_threads, 0, stream>>>(
-        scores, probs, row_max, row_sum, row_alpha, cols, scale, true);
-  } else {
-    H3_CHECK(row_max && row_sum && row_alpha, "seedvr2::online_softmax_block_f32_to_bf16: null stats buffer");
-    online_softmax_block_reg_kernel<false><<<static_cast<unsigned>(rows), k_threads, 0, stream>>>(
-        scores, probs, row_max, row_sum, row_alpha, cols, scale, first_block);
-  }
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void online_attn_accum_f32(float* acc, const float* pv_tile, const float* row_alpha, int rows, int cols,
-                           bool first_block, cudaStream_t stream) {
-  H3_CHECK(acc && pv_tile && rows > 0 && cols > 0 && (cols & 3) == 0 && kernels::is_aligned16(acc) &&
-               kernels::is_aligned16(pv_tile),
-           "seedvr2::online_attn_accum_f32: invalid args");
-  if (!first_block) H3_CHECK(row_alpha != nullptr, "seedvr2::online_attn_accum_f32: null row_alpha");
-  const int c_vec4 = cols >> 2;
-  const std::size_t total = std::size_t(rows) * c_vec4;
-  online_attn_accum_vec4_kernel<<<blocks_for(total, k_threads), k_threads, 0, stream>>>(
-      reinterpret_cast<float4*>(acc), reinterpret_cast<const float4*>(pv_tile), row_alpha, rows, c_vec4, first_block);
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void online_attn_finalize_bf16(const float* acc, const float* row_sum, __nv_bfloat16* out, int rows, int cols,
-                               cudaStream_t stream) {
-  H3_CHECK(acc && row_sum && out && rows > 0 && cols > 0 && (cols & 3) == 0 && kernels::is_aligned16(acc) &&
-               kernels::is_aligned8(out),
-           "seedvr2::online_attn_finalize_bf16: invalid args");
-  const int c_vec4 = cols >> 2;
-  const std::size_t total = std::size_t(rows) * c_vec4;
-  online_attn_finalize_vec4_kernel<<<blocks_for(total, k_threads), k_threads, 0, stream>>>(
-      reinterpret_cast<const float4*>(acc), row_sum, reinterpret_cast<uint2*>(out), rows, c_vec4);
   CUDA_CHECK(cudaGetLastError());
 }
 

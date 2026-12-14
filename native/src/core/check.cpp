@@ -11,17 +11,7 @@
 #include <sstream>
 #include <unordered_map>
 
-#ifdef _WIN32
-#  ifndef WIN32_LEAN_AND_MEAN
-#    define WIN32_LEAN_AND_MEAN
-#  endif
-#  ifndef NOMINMAX
-#    define NOMINMAX
-#  endif
-#  include <windows.h>
-#endif
-
-namespace h3 {
+namespace tela {
 namespace {
 
 constexpr std::size_t k_max_oom_procs = 8;

@@ -1,15 +1,17 @@
 #pragma once
 
-#include "h3/engine.h"
+#include "tela/engine.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
-namespace h3::engine {
+namespace tela::engine {
 
 inline constexpr int k_default_video_crf = 16;
 
@@ -70,12 +72,21 @@ ControlFrames fit_control_frames(const std::uint8_t* src_rgb, int src_frames, in
 ControlFrames load_control_frames(const std::filesystem::path& path, int target_frames, int target_w, int target_h,
                                   double target_fps = 24.0);
 
-void write_clip(const h3_outputs& outputs, const std::filesystem::path& mp4,
-                const VideoEncodeOptions& encode = {}, double fps = 24.0);
+void write_clip(const tela_outputs& outputs, const std::filesystem::path& mp4,
+                const VideoEncodeOptions& encode = {}, double fps = 24.0,
+                std::string_view metadata_comment = {});
+void remux_video_with_audio(const std::filesystem::path& src_video, const float* pcm, int samples, int rate,
+                            const std::filesystem::path& out_path, std::string_view metadata_comment = {});
 std::vector<std::uint8_t> encode_png(const std::uint8_t* rgb, int width, int height);
-void write_image(const h3_outputs& outputs, const std::filesystem::path& image);
+void write_image(const tela_outputs& outputs, const std::filesystem::path& image,
+                 std::string_view metadata_json = {});
 void concat_clips(std::span<const std::filesystem::path> inputs, const std::filesystem::path& mp4,
-                  const VideoEncodeOptions& encode = {});
+                  const VideoEncodeOptions& encode = {}, std::string_view metadata_comment = {});
+std::optional<std::string> read_png_metadata(const std::filesystem::path& png);
+std::optional<std::string> read_media_comment(const std::filesystem::path& file);
 bool convert_openai_rgba_mask(const std::filesystem::path& src, const std::filesystem::path& dst);
+
+std::optional<std::string> find_media_tool(std::string_view name);
+std::string require_media_tool(std::string_view name, std::string_view purpose);
 
 }

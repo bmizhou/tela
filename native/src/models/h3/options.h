@@ -18,7 +18,7 @@
 #include <string_view>
 #include <vector>
 
-namespace h3::model {
+namespace tela::model {
 
 inline constexpr std::string_view k_text_nvfp4_awq_file = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors";
 inline constexpr std::string_view k_text_nvfp4_file = "qwen3vl_32b_minimax_h3_nvfp4.safetensors";
@@ -31,6 +31,9 @@ inline constexpr std::string_view k_ostris_image_vae_file = "ostris_h3_image_vae
 inline constexpr std::string_view k_minimax_image_vae_file = "minimax_h3_image_vae_fp16.safetensors";
 
 enum class RefModPresent : std::uint8_t { auto_, on, off };
+
+inline constexpr dial::Schema k_h3_dial_schema{
+    .hidden = hidden, .model_family = k_dial_family, .shift_names = k_dial_shift_names, .bias_names = k_dial_bias_names};
 
 struct LatentUpscalerSpec {
   std::filesystem::path checkpoint;
@@ -60,6 +63,8 @@ struct Options : engine::Options {
   std::filesystem::path audio_vae = "minimax_h3_audio_vae_fp32.safetensors";
   std::vector<refmod::Spec> refmods;
   RefModPresent refmod_present = RefModPresent::auto_;
+  std::vector<float> dial_condition_bias;
+  std::string dial_bias_key;
   bool is_vae_encode_int8 = true;
   vae::DecodePrecision vae_decode_precision = vae::DecodePrecision::int8;
   text_encoder::WeightPrecision text_precision = text_encoder::WeightPrecision::int8;
@@ -74,7 +79,9 @@ struct Options : engine::Options {
   std::filesystem::path plato_key;
   std::filesystem::path first_frame;
   std::filesystem::path last_frame;
+  std::vector<engine::GuideClipSpec> guide_clips;
   std::filesystem::path canvas;
+  std::filesystem::path dub;
   engine::MaskSpec mask;
   bool has_explicit_audio_mode = false;
   bool has_explicit_knots = false;

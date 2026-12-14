@@ -4,6 +4,7 @@
 #include "engine/pipeline.h"
 #include "gpu/profile.h"
 #include "lora/lora.h"
+#include "models/common/dial.h"
 #include "plan/plan.h"
 
 #include <cmath>
@@ -16,7 +17,7 @@
 #include <string_view>
 #include <vector>
 
-namespace h3::engine {
+namespace tela::engine {
 
 enum class PreviewMode : std::uint8_t { auto_, on, off };
 
@@ -40,6 +41,13 @@ struct ControlSpec {
   ControlSchedule schedule;
   bool empty() const noexcept { return path.empty(); }
   bool operator==(const ControlSpec&) const = default;
+};
+
+struct PromptRefs {
+  std::vector<int> sheets;
+  std::vector<int> guides;
+  bool empty() const noexcept { return sheets.empty() && guides.empty(); }
+  bool operator==(const PromptRefs&) const = default;
 };
 
 inline void validate_control_schedule(const ControlSchedule& s) {
@@ -66,6 +74,7 @@ struct Options {
   std::filesystem::path hessians;
   std::filesystem::path capture_hessians;
   std::vector<lora::File> loras;
+  std::vector<dial::Spec> dials;
   int device = 0;
   std::size_t vram_budget_bytes = 0;
   std::size_t ram_budget_bytes = 0;
@@ -89,6 +98,7 @@ struct Options {
   std::optional<UpscalerSpec> upscaler;
   ControlSpec controlnet;
   std::filesystem::path control;
+  PromptRefs prompt_refs;
   std::vector<std::string> extra;
   std::vector<OptionEvent> history;
   bool has_reset = false;
@@ -112,8 +122,13 @@ void apply_env_defaults(Options& opts);
 std::filesystem::path resolve_preset_path(std::string_view value);
 std::vector<std::pair<int, std::string>> read_preset_lines(std::string_view value);
 std::string preset_label(const Options& opts);
-bool apply_option(Options& opts, std::string_view normalized_key, std::string_view value, bool& has_loras);
-void apply_pairs(Options& opts, std::span<const std::string_view> pairs, bool& has_loras);
+struct RepeatState {
+  bool has_loras = false;
+  bool has_dials = false;
+};
+
+bool apply_option(Options& opts, std::string_view normalized_key, std::string_view value, RepeatState& seen);
+void apply_pairs(Options& opts, std::span<const std::string_view> pairs, RepeatState& seen);
 void dedupe_loras(std::vector<lora::File>& loras, std::size_t& auto_preset_lora_count, bool emit_warnings = true);
 void resolve_loras(Options& opts, std::span<const parse::ModelRoot> roots, bool emit_warnings = true,
                    bool emit_log = true);
@@ -124,6 +139,8 @@ Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options 
 UpscalerSpec parse_upscaler_spec(std::string_view key, std::string_view value);
 ControlSpec parse_control_spec(std::string_view key, std::string_view value);
 void validate_control(const Options& opts, const ModelSpec& spec, bool require_media = true);
+void validate_dials(const Options& opts, const ModelSpec& spec);
+void validate_prompt_refs(const Options& opts, const ModelSpec& spec);
 using parse::ValidationError;
 
 std::span<const OptionDef> option_defs() noexcept;
@@ -134,10 +151,10 @@ std::filesystem::path find_preset(std::string_view name, const std::filesystem::
 std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir = {});
 std::vector<std::string> list_presets(const std::filesystem::path& exe_dir = {});
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& opts);
-RenderMeta render_meta(const h3_engine* engine);
-ResidencyStatus residency_status(const h3_engine* engine) noexcept;
-std::filesystem::path resolved_checkpoint(const h3_engine* engine);
-std::string resolved_preset_label(const h3_engine* engine);
+RenderMeta render_meta(const tela_engine* engine);
+ResidencyStatus residency_status(const tela_engine* engine) noexcept;
+std::filesystem::path resolved_checkpoint(const tela_engine* engine);
+std::string resolved_preset_label(const tela_engine* engine);
 enum class RefModKind : std::uint8_t { image, video, audio };
 
 struct RefModSource {

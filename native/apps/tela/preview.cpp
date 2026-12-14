@@ -26,8 +26,9 @@
 #include <cstring>
 #include <format>
 #include <memory>
+#include <optional>
 
-namespace h3::cli {
+namespace tela::cli {
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -74,11 +75,11 @@ void query_term_size(int, int& cols, int& rows) {
   }
   cols = rows = 0;
 }
-#define H3_DUP ::_dup
-#define H3_DUP2 ::_dup2
-#define H3_CLOSE ::_close
-#define H3_FDOPEN ::_fdopen
-#define H3_OPEN_NULL() ::_open("NUL", _O_WRONLY)
+#define TELA_DUP ::_dup
+#define TELA_DUP2 ::_dup2
+#define TELA_CLOSE ::_close
+#define TELA_FDOPEN ::_fdopen
+#define TELA_OPEN_NULL() ::_open("NUL", _O_WRONLY)
 #else
 constexpr int k_stderr_fd = STDERR_FILENO;
 std::atomic<int> g_hud_tty_fd{-1};
@@ -99,11 +100,11 @@ void query_term_size(int fd, int& cols, int& rows) {
   if (::ioctl(fd, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) { cols = int(ws.ws_col); rows = int(ws.ws_row); }
   else { cols = rows = 0; }
 }
-#define H3_DUP ::dup
-#define H3_DUP2 ::dup2
-#define H3_CLOSE ::close
-#define H3_FDOPEN ::fdopen
-#define H3_OPEN_NULL() ::open("/dev/null", O_WRONLY)
+#define TELA_DUP ::dup
+#define TELA_DUP2 ::dup2
+#define TELA_CLOSE ::close
+#define TELA_FDOPEN ::fdopen
+#define TELA_OPEN_NULL() ::open("/dev/null", O_WRONLY)
 #endif
 
 double elapsed_sec(Clock::time_point from) { return std::chrono::duration<double>(Clock::now() - from).count(); }
@@ -132,8 +133,8 @@ void launch_host_event(cudaStream_t stream, Payload payload) {
 }
 
 bool is_preview_enabled(int mode, bool is_tty, const char* term) {
-  if (mode == H3_PREVIEW_ON) return true;
-  if (mode == H3_PREVIEW_OFF) return false;
+  if (mode == TELA_PREVIEW_ON) return true;
+  if (mode == TELA_PREVIEW_OFF) return false;
   return is_tty && !(term && std::string_view(term) == "dumb");
 }
 
@@ -540,22 +541,22 @@ bool PreviewHud::has_decoded_preview() const {
 
 PreviewHud::PreviewHud(std::string output_name, float scale) : scale_(scale) {
   snap_.output_name = output_name.empty() ? "out.mp4" : std::move(output_name);
-  render_t0_ = stage_t0_ = Clock::now();
+  render_t0_ = stage_t0_ = last_step_t_ = Clock::now();
   kitty_enabled_ = supports_kitty_graphics();
   preview_rgb_ = make_placeholder_rgb(grid_.px_w(), grid_.px_h());
-  saved_stderr_fd_ = H3_DUP(k_stderr_fd);
+  saved_stderr_fd_ = TELA_DUP(k_stderr_fd);
   if (saved_stderr_fd_ >= 0) {
     query_term_size(saved_stderr_fd_, term_cols_, term_rows_);
-    if (const int tty_dup = H3_DUP(saved_stderr_fd_); tty_dup >= 0) {
-      tty_ = H3_FDOPEN(tty_dup, "wb");
+    if (const int tty_dup = TELA_DUP(saved_stderr_fd_); tty_dup >= 0) {
+      tty_ = TELA_FDOPEN(tty_dup, "wb");
       if (tty_) std::setvbuf(tty_, nullptr, _IONBF, 0);
-      else H3_CLOSE(tty_dup);
+      else TELA_CLOSE(tty_dup);
     }
     install_signal_handlers(os::is_tty(saved_stderr_fd_) ? saved_stderr_fd_ : -1);
-    if (const int devnull = H3_OPEN_NULL(); devnull >= 0) {
+    if (const int devnull = TELA_OPEN_NULL(); devnull >= 0) {
       std::fflush(stderr);
-      H3_DUP2(devnull, k_stderr_fd);
-      H3_CLOSE(devnull);
+      TELA_DUP2(devnull, k_stderr_fd);
+      TELA_CLOSE(devnull);
     }
   }
   std::string boot = std::format("{} {}loading{}    {}starting\xe2\x80\xa6{}", pal::sfumato_mark, pal::bone100, pal::reset,
@@ -567,13 +568,25 @@ PreviewHud::PreviewHud(std::string output_name, float scale) : scale_(scale) {
 
 PreviewHud::~PreviewHud() {
   try { finish(); } catch (...) {}
+  if (stream_device_ >= 0) {
+    gpu::NothrowDeviceGuard dg(stream_device_);
+    slot_dma_done_ = {};
+  }
 }
 
-void PreviewHud::callback(void* ctx, const h3_progress_event* event) {
+void PreviewHud::callback(void* ctx, const tela_progress_event* event) {
   if (ctx && event) static_cast<PreviewHud*>(ctx)->on_event(*event);
 }
 
 void PreviewHud::sync_stream() {
+  std::optional<gpu::NothrowDeviceGuard> dg;
+  if (stream_device_ >= 0) dg.emplace(stream_device_);
+  for (std::size_t i = 0; i < slot_dma_done_.size(); ++i) {
+    if (slot_dma_pending_[i]) {
+      slot_dma_done_[i].sync_nothrow();
+      slot_dma_pending_[i] = false;
+    }
+  }
   if (has_stream_work_ && last_stream_) {
     gpu::sync_download(static_cast<cudaStream_t>(last_stream_));
     has_stream_work_ = false;
@@ -607,6 +620,9 @@ void PreviewHud::ensure_buffers(int video_h, int video_w, int num_frames) {
   if (avail_bytes > 0 && need_bytes * 2 > avail_bytes / 4) return;
   sync_stream();
   std::lock_guard<std::mutex> lock(mu_);
+  active_buf_ = -1;
+  latent_dirty_ = false;
+  slot_busy_ = {false, false};
   for (auto& buf : pinned_z0_) {
     buf.reset();
     buf = std::make_unique<Pinned>(need_bytes);
@@ -650,10 +666,10 @@ void PreviewHud::restore_terminal() {
   }
   if (has_drawn_) write_tty("\x1b[?25h");
 
-  if (saved_stderr_fd_ >= 0) { std::fflush(stderr); H3_DUP2(saved_stderr_fd_, k_stderr_fd); }
+  if (saved_stderr_fd_ >= 0) { std::fflush(stderr); TELA_DUP2(saved_stderr_fd_, k_stderr_fd); }
   restore_signal_handlers();
   if (tty_) { std::fclose(tty_); tty_ = nullptr; }
-  if (saved_stderr_fd_ >= 0) { H3_CLOSE(saved_stderr_fd_); saved_stderr_fd_ = -1; }
+  if (saved_stderr_fd_ >= 0) { TELA_CLOSE(saved_stderr_fd_); saved_stderr_fd_ = -1; }
 }
 
 void PreviewHud::finish() {
@@ -675,9 +691,23 @@ void PreviewHud::on_block_host(const BlockTick& t) {
 void PreviewHud::on_step_ready_host(const StepReady& r) {
   {
     std::lock_guard<std::mutex> lock(mu_);
-    active_buf_ = r.buf_idx, has_latent_ = latent_dirty_ = true;
-    latent_h_ = r.video_h, latent_w_ = r.video_w, latent_frames_ = r.num_frames;
-    snap_.step = snap_.last_step_idx = r.step, snap_.block = snap_.blocks, snap_.last_step_ms = r.step_ms;
+    if (r.buf_idx >= 0 && r.buf_idx < 2 && r.seq == slot_seq_[std::size_t(r.buf_idx)]) {
+      slot_busy_[std::size_t(r.buf_idx)] = false;
+      active_buf_ = r.buf_idx;
+      has_latent_ = latent_dirty_ = true;
+      latent_h_ = r.video_h;
+      latent_w_ = r.video_w;
+      latent_frames_ = r.num_frames;
+    }
+    snap_.step = snap_.last_step_idx = r.step, snap_.block = snap_.blocks;
+    const auto now = Clock::now();
+    if (r.step_ms > 0.0) {
+      snap_.last_step_ms = r.step_ms;
+    } else {
+      const double dt_ms = std::chrono::duration<double, std::milli>(now - last_step_t_).count();
+      if (dt_ms > 0.0) snap_.last_step_ms = dt_ms;
+    }
+    last_step_t_ = now;
     if (r.steps > 0) snap_.steps = r.steps;
     if (r.dit_ms >= 0.0) snap_.dit_ms = r.dit_ms;
     if (r.step_tflops > 0.0) snap_.step_tflops = r.step_tflops;
@@ -686,7 +716,7 @@ void PreviewHud::on_step_ready_host(const StepReady& r) {
   cv_.notify_one();
 }
 
-void PreviewHud::apply_common_locked(const h3_progress_event& ev) {
+void PreviewHud::apply_common_locked(const tela_progress_event& ev) {
   if (ev.gpu_name) snap_.gpu_name = ev.gpu_name;
   if (ev.quant) snap_.quant = ev.quant;
   snap_.cc = ev.cc, snap_.frames = ev.frames, snap_.width = ev.width, snap_.height = ev.height;
@@ -703,7 +733,7 @@ void PreviewHud::apply_common_locked(const h3_progress_event& ev) {
   if (ev.step_tflops > 0.0) snap_.step_tflops = ev.step_tflops;
 }
 
-void PreviewHud::on_calibrate(const h3_progress_event& ev) {
+void PreviewHud::on_calibrate(const tela_progress_event& ev) {
   std::string line;
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -719,7 +749,7 @@ void PreviewHud::on_calibrate(const h3_progress_event& ev) {
   write_tty("\r" + line + "\x1b[K");
 }
 
-void PreviewHud::on_stage_start(const h3_progress_event& ev, bool is_encode) {
+void PreviewHud::on_stage_start(const tela_progress_event& ev, bool is_encode) {
   clear_cal_line();
   if (!is_encode && (ev.latent_channels == 0 || ev.latent_channels == 24)) ensure_buffers(ev.video_h, ev.video_w);
   refresh_vram();
@@ -733,13 +763,13 @@ void PreviewHud::on_stage_start(const h3_progress_event& ev, bool is_encode) {
       reset_grid_locked(ev.video_w > 0 ? ev.video_w : ev.width, ev.video_h > 0 ? ev.video_h : ev.height);
       render_t0_ = Clock::now();
     }
-    stage_t0_ = Clock::now(), dirty_ = true;
+    stage_t0_ = last_step_t_ = Clock::now(), dirty_ = true;
   }
   start_worker();
   cv_.notify_one();
 }
 
-void PreviewHud::on_step_x0(const h3_progress_event& ev) {
+void PreviewHud::on_step_x0(const tela_progress_event& ev) {
   auto update_timing_locked = [&] {
     snap_.step = snap_.last_step_idx = ev.step;
     snap_.block = snap_.blocks;
@@ -776,18 +806,41 @@ void PreviewHud::on_step_x0(const h3_progress_event& ev) {
     ensure_buffers(ev.video_h, ev.video_w, nframes);
     const std::size_t hw = std::size_t(ev.video_h) * std::size_t(ev.video_w), frame_floats = 24u * hw;
     const int wi = next_write_buf_;
+    if (slot_dma_pending_[std::size_t(wi)]) {
+      slot_dma_done_[std::size_t(wi)].sync();
+      slot_dma_pending_[std::size_t(wi)] = false;
+    }
     float* dst = nullptr;
     std::size_t cap_floats = 0;
+    std::uint64_t seq = 0;
     {
       std::lock_guard<std::mutex> lock(mu_);
       dst = pinned_ptr(wi);
       cap_floats = pinned_floats_;
+      if (dst && cap_floats >= std::size_t(nframes) * frame_floats) {
+        if (active_buf_ == wi) {
+          active_buf_ = -1;
+          latent_dirty_ = false;
+        }
+        slot_busy_[std::size_t(wi)] = true;
+        seq = ++next_slot_seq_;
+        slot_seq_[std::size_t(wi)] = seq;
+      }
     }
     if (dst && cap_floats >= std::size_t(nframes) * frame_floats) {
+      ScopeGuard release_busy([&] {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (slot_seq_[std::size_t(wi)] == seq) slot_busy_[std::size_t(wi)] = false;
+      });
       next_write_buf_ = 1 - wi;
       const StepReady ready{this, wi, ev.step, ev.steps, nframes, ev.video_h, ev.video_w,
-                            ev.stage_ms, ev.dit_ms, ev.step_tflops};
+                            ev.stage_ms, ev.dit_ms, ev.step_tflops, seq};
       if (ev.is_device) {
+        if (stream_device_ < 0 && cudaGetDevice(&stream_device_) != cudaSuccess) {
+          (void)cudaGetLastError();
+          stream_device_ = -1;
+        }
+        if (!slot_dma_done_[std::size_t(wi)]) slot_dma_done_[std::size_t(wi)] = gpu::Event::create();
         const std::size_t hw_bytes = hw * sizeof(float);
         auto stream = static_cast<cudaStream_t>(ev.cuda_stream);
         for (int fi = 0; fi < nframes; ++fi) {
@@ -798,16 +851,17 @@ void PreviewHud::on_step_x0(const h3_progress_event& ev) {
         }
         last_stream_ = ev.cuda_stream, has_stream_work_ = true;
         launch_host_event<StepReady, &PreviewHud::on_step_ready_host>(stream, ready);
+        slot_dma_done_[std::size_t(wi)].record(stream);
+        slot_dma_pending_[std::size_t(wi)] = true;
+        release_busy.dismiss();
       } else {
         const std::size_t stride = std::size_t(ev.video_t) * hw;
-        {
-          std::lock_guard<std::mutex> lock(mu_);
-          for (int fi = 0; fi < nframes; ++fi)
-            for (int c = 0; c < 24; ++c)
-              std::memcpy(dst + std::size_t(fi) * frame_floats + std::size_t(c) * hw,
-                          ev.denoised + std::size_t(c) * stride + std::size_t(kfs[std::size_t(fi)]) * hw,
-                          hw * sizeof(float));
-        }
+        for (int fi = 0; fi < nframes; ++fi)
+          for (int c = 0; c < 24; ++c)
+            std::memcpy(dst + std::size_t(fi) * frame_floats + std::size_t(c) * hw,
+                        ev.denoised + std::size_t(c) * stride + std::size_t(kfs[std::size_t(fi)]) * hw,
+                        hw * sizeof(float));
+        release_busy.dismiss();
         on_step_ready_host(ready);
       }
       return;
@@ -821,7 +875,7 @@ void PreviewHud::on_step_x0(const h3_progress_event& ev) {
   cv_.notify_one();
 }
 
-void PreviewHud::on_decode_done(const h3_progress_event& ev) {
+void PreviewHud::on_decode_done(const tela_progress_event& ev) {
   PreviewGrid g;
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -844,7 +898,7 @@ void PreviewHud::on_decode_done(const h3_progress_event& ev) {
   cv_.notify_one();
 }
 
-void PreviewHud::on_done(const h3_progress_event& ev) {
+void PreviewHud::on_done(const tela_progress_event& ev) {
   if (is_finished_.exchange(true, std::memory_order_acq_rel)) return;
   sync_stream();
   stop_worker();
@@ -861,7 +915,8 @@ void PreviewHud::on_done(const h3_progress_event& ev) {
       preview_rgb_.resize(exp);
       downsample_rgb_box(ev.decoded_rgb, ev.decoded_w, ev.decoded_h, preview_rgb_.data(), grid_.px_w(), grid_.px_h());
       has_decoded_rgb_ = true;
-    } else if (has_latent_ && latent_dirty_ && pinned_ptr(active_buf_)) {
+    } else if (has_latent_ && latent_dirty_ && active_buf_ >= 0 && !slot_busy_[std::size_t(active_buf_)] &&
+               pinned_ptr(active_buf_)) {
       std::vector<std::uint8_t> done_rgb(std::size_t(latent_h_) * std::size_t(latent_w_) * 3);
       project_latent_rgb(pinned_ptr(active_buf_), latent_h_, latent_w_, done_rgb.data());
       preview_rgb_.resize(exp);
@@ -879,18 +934,18 @@ void PreviewHud::on_done(const h3_progress_event& ev) {
   restore_terminal();
 }
 
-void PreviewHud::on_event(const h3_progress_event& ev) {
+void PreviewHud::on_event(const tela_progress_event& ev) {
   if (is_finished_.load(std::memory_order_acquire)) return;
   switch (ev.stage) {
-    case H3_STAGE_CALIBRATE: on_calibrate(ev); break;
-    case H3_STAGE_ENCODE_START: on_stage_start(ev, true); break;
-    case H3_STAGE_SAMPLE_START: on_stage_start(ev, false); break;
-    case H3_STAGE_ENCODE_DONE: {
+    case TELA_STAGE_CALIBRATE: on_calibrate(ev); break;
+    case TELA_STAGE_ENCODE_START: on_stage_start(ev, true); break;
+    case TELA_STAGE_SAMPLE_START: on_stage_start(ev, false); break;
+    case TELA_STAGE_ENCODE_DONE: {
       { std::lock_guard<std::mutex> lock(mu_); snap_.encode_ms = ev.encode_ms; dirty_ = true; }
       cv_.notify_one();
       break;
     }
-    case H3_STAGE_BLOCK: {
+    case TELA_STAGE_BLOCK: {
       int steps = ev.steps, blocks = ev.blocks;
       if (steps <= 0 || blocks <= 0) {
         std::lock_guard<std::mutex> lock(mu_);
@@ -902,8 +957,8 @@ void PreviewHud::on_event(const h3_progress_event& ev) {
           static_cast<cudaStream_t>(ev.cuda_stream), {this, ev.step, steps, ev.block, blocks});
       break;
     }
-    case H3_STAGE_STEP_X0: on_step_x0(ev); break;
-    case H3_STAGE_DECODE_START: {
+    case TELA_STAGE_STEP_X0: on_step_x0(ev); break;
+    case TELA_STAGE_DECODE_START: {
       refresh_vram();
       {
         std::lock_guard<std::mutex> lock(mu_);
@@ -913,8 +968,8 @@ void PreviewHud::on_event(const h3_progress_event& ev) {
       cv_.notify_one();
       break;
     }
-    case H3_STAGE_DECODE_DONE: on_decode_done(ev); break;
-    case H3_STAGE_DONE: on_done(ev); break;
+    case TELA_STAGE_DECODE_DONE: on_decode_done(ev); break;
+    case TELA_STAGE_DONE: on_done(ev); break;
   }
 }
 
@@ -944,7 +999,8 @@ void PreviewHud::worker_loop() {
       snap.elapsed_s = elapsed_sec(render_t0_), snap.stage_elapsed_s = elapsed_sec(stage_t0_);
       if (has_decoded_rgb_ && !decoded_preview_rgb_.empty()) {
         frame_rgb = decoded_preview_rgb_;
-      } else if (has_latent_ && latent_dirty_ && pinned_ptr(active_buf_) && latent_frames_ > 0) {
+      } else if (has_latent_ && latent_dirty_ && active_buf_ >= 0 && !slot_busy_[std::size_t(active_buf_)] &&
+                 pinned_ptr(active_buf_) && latent_frames_ > 0) {
         const std::size_t floats = std::size_t(latent_frames_) * 24u * std::size_t(latent_h_) * std::size_t(latent_w_);
         local_z0.resize(floats);
         std::memcpy(local_z0.data(), pinned_ptr(active_buf_), floats * sizeof(float));

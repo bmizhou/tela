@@ -10,6 +10,7 @@
 #include "kernels/conv/conv3d_bf16.h"
 #include "kernels/linear/blas.h"
 #include "kernels/norm/norm.h"
+#include "models/common/tile.h"
 #include "models/common/vram.h"
 #include "models/seedvr2/config.h"
 #include "models/seedvr2/kernels/vae_ops.h"
@@ -25,13 +26,11 @@
 #include <utility>
 #include <vector>
 
-namespace h3::models::seedvr2 {
+namespace tela::models::seedvr2 {
 namespace {
 
 constexpr int k_enc_ch[4] = {128, 256, 512, 512};
 constexpr int k_dec_ch[4] = {512, 512, 256, 128};
-constexpr int k_mid_attn_q_chunk = 2048;
-constexpr int k_mid_attn_k_chunk = 4096;
 constexpr int k_enc_cache_slots = 32;
 constexpr int k_dec_cache_slots = 48;
 constexpr std::size_t k_blas_ws_bytes = std::size_t(4) << 20;
@@ -104,31 +103,13 @@ void run_mid_attn(nn::Ctx& c, const VaeMidAttnW& attn, __nv_bfloat16* x, int fra
   auto k_buf = c.alloc<__nv_bfloat16>(hw, ch);
   auto v_buf = c.alloc<__nv_bfloat16>(hw, ch);
   auto ctx_buf = c.alloc<__nv_bfloat16>(hw, ch);
-  const int q_chunk = std::min(hw, k_mid_attn_q_chunk);
-  const int k_chunk = std::min(hw, k_mid_attn_k_chunk);
-  const bool multi_k = (hw > k_chunk);
-  auto scores = c.alloc<float>(q_chunk, k_chunk);
-  auto probs = c.alloc<__nv_bfloat16>(q_chunk, k_chunk);
-  nn::Tensor<float> acc_f32{};
-  nn::Tensor<float> pv_f32{};
-  nn::Tensor<float> row_max{};
-  nn::Tensor<float> row_sum{};
-  nn::Tensor<float> row_alpha{};
-  if (multi_k) {
-    acc_f32 = c.alloc<float>(q_chunk, ch);
-    pv_f32 = c.alloc<float>(q_chunk, ch);
-    row_max = c.alloc<float>(q_chunk, 1);
-    row_sum = c.alloc<float>(q_chunk, 1);
-    row_alpha = c.alloc<float>(q_chunk, 1);
-  }
-  auto ws = c.alloc_ws(k_blas_ws_bytes);
   if (c.is_measuring()) {
     run_linear_1x1(c, attn.to_q, nullptr, hw, nullptr);
+    vae::run_mid_attn_core(c, nullptr, nullptr, nullptr, nullptr, hw, ch);
     run_linear_1x1(c, attn.to_out, nullptr, hw, nullptr, nullptr);
     return;
   }
 
-  const float scale = 1.0f / std::sqrt(float(ch));
   const std::size_t frame_elems = std::size_t(hw) * ch;
   for (int f = 0; f < frames; ++f) {
     const __nv_bfloat16* nf = normed.data + std::size_t(f) * frame_elems;
@@ -136,57 +117,7 @@ void run_mid_attn(nn::Ctx& c, const VaeMidAttnW& attn, __nv_bfloat16* x, int fra
     run_linear_1x1(c, attn.to_q, nf, hw, q_buf.data);
     run_linear_1x1(c, attn.to_k, nf, hw, k_buf.data);
     run_linear_1x1(c, attn.to_v, nf, hw, v_buf.data);
-
-    for (int q0 = 0; q0 < hw; q0 += q_chunk) {
-      const int qn = std::min(q_chunk, hw - q0);
-      for (int k0 = 0; k0 < hw; k0 += k_chunk) {
-        const int kn = std::min(k_chunk, hw - k0);
-        const bool first_k = (k0 == 0);
-        linear::DenseGemm qk{};
-        qk.w = k_buf.data + std::size_t(k0) * ch;
-        qk.x = q_buf.data + std::size_t(q0) * ch;
-        qk.y = scores.data;
-        qk.m = qn;
-        qk.n = kn;
-        qk.k = ch;
-        qk.ab_type = CUDA_R_16BF;
-        qk.cd_type = CUDA_R_32F;
-        qk.compute = CUBLAS_COMPUTE_32F;
-        qk.trans_w = true;
-        qk.trans_x = false;
-        qk.workspace = ws.data;
-        qk.workspace_bytes = ws.bytes;
-        linear::dense_gemm(qk, c.stream);
-
-        vae_ops::online_softmax_block_f32_to_bf16(
-            scores.data, probs.data, multi_k ? row_max.data : nullptr, multi_k ? row_sum.data : nullptr,
-            multi_k ? row_alpha.data : nullptr, qn, kn, scale, first_k, !multi_k, c.stream);
-
-        linear::DenseGemm pv{};
-        pv.w = v_buf.data + std::size_t(k0) * ch;
-        pv.x = probs.data;
-        pv.y = multi_k ? static_cast<void*>(pv_f32.data) : static_cast<void*>(ctx_buf.data + std::size_t(q0) * ch);
-        pv.m = qn;
-        pv.n = ch;
-        pv.k = kn;
-        pv.ab_type = CUDA_R_16BF;
-        pv.cd_type = multi_k ? CUDA_R_32F : CUDA_R_16BF;
-        pv.compute = CUBLAS_COMPUTE_32F;
-        pv.trans_w = false;
-        pv.trans_x = false;
-        pv.workspace = ws.data;
-        pv.workspace_bytes = ws.bytes;
-        linear::dense_gemm(pv, c.stream);
-
-        if (multi_k) {
-          vae_ops::online_attn_accum_f32(acc_f32.data, pv_f32.data, row_alpha.data, qn, ch, first_k, c.stream);
-        }
-      }
-      if (multi_k) {
-        vae_ops::online_attn_finalize_bf16(acc_f32.data, row_sum.data, ctx_buf.data + std::size_t(q0) * ch, qn, ch,
-                                           c.stream);
-      }
-    }
+    vae::run_mid_attn_core(c, q_buf.data, k_buf.data, v_buf.data, ctx_buf.data, hw, ch);
     run_linear_1x1(c, attn.to_out, ctx_buf.data, hw, xf, xf);
   }
 }
@@ -532,8 +463,8 @@ std::vector<float> SeedVr2Vae::encode_tile(const std::uint8_t* rgb_u8, int src_h
 std::vector<float> SeedVr2Vae::encode(const std::uint8_t* rgb_u8, int t_in, int h_in, int w_in, int tile_px,
                                       int tile_overlap_px, std::size_t vram_budget_bytes, cudaStream_t stream,
                                       bool* used_tiling) {
-  H3_CHECK(has_enc_, "seedvr2 vae: encoder weights not loaded");
-  H3_CHECK(rgb_u8 && t_in > 0 && h_in > 0 && w_in > 0, "seedvr2 vae::encode: invalid inputs");
+  TELA_CHECK(has_enc_, "seedvr2 vae: encoder weights not loaded");
+  TELA_CHECK(rgb_u8 && t_in > 0 && h_in > 0 && w_in > 0, "seedvr2 vae::encode: invalid inputs");
   gpu::DeviceGuard dg(device_);
 
   const auto [h_pad, w_pad] = pad_spatial_dims(h_in, w_in, 16);
@@ -785,15 +716,15 @@ void SeedVr2Vae::decode_tile_slices(const float* lat_cthw, int full_h_lat, int f
 std::vector<float> SeedVr2Vae::decode(const float* lat_cthw, int t_lat, int h_lat, int w_lat, int t_out, int h_out,
                                       int w_out, int tile_px, int tile_overlap_px, std::size_t vram_budget_bytes,
                                       cudaStream_t stream, bool* used_tiling) {
-  H3_CHECK(has_dec_, "seedvr2 vae: decoder weights not loaded");
-  H3_CHECK(lat_cthw && t_lat > 0 && h_lat > 0 && w_lat > 0 && t_out > 0 && h_out > 0 && w_out > 0,
+  TELA_CHECK(has_dec_, "seedvr2 vae: decoder weights not loaded");
+  TELA_CHECK(lat_cthw && t_lat > 0 && h_lat > 0 && w_lat > 0 && t_out > 0 && h_out > 0 && w_out > 0,
            "seedvr2 vae::decode: invalid inputs");
   gpu::DeviceGuard dg(device_);
 
   const int h_pad = h_lat * 8;
   const int w_pad = w_lat * 8;
   const int t_pix_pad = std::max(1, (t_lat - 1) * 4 + 1);
-  H3_CHECK(t_out <= t_pix_pad && h_out <= h_pad && w_out <= w_pad, "seedvr2 vae::decode: crop exceeds decoded size");
+  TELA_CHECK(t_out <= t_pix_pad && h_out <= h_pad && w_out <= w_pad, "seedvr2 vae::decode: crop exceeds decoded size");
 
   const std::size_t usable =
       vram::usable_bytes_or_fallback(device_, scratch_.capacity() + cache_arena_.capacity(), vram_budget_bytes);
