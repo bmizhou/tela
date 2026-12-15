@@ -2,6 +2,7 @@
 #include "models/h3/dit.h"
 #include "models/h3/controlnet.h"
 #include "models/h3/hessian_h3.h"
+#include "models/h3/qkv.h"
 #include "models/h3/dit_sampler.h"
 #include "models/h3/dit_sampler_internal.h"
 
@@ -272,7 +273,7 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
     }
   }
 
-  perf::state().qkv_chunk.hit(true);
+  perf::state().record_fusion("qkv_chunk", true);
   std::array<std::vector<lora::Factors>, 3> br_sub;
   const attn::Shape dense_shape = attn::pick_shape(precision.dense, gpu::device(model.profile.facts));
   const auto* dense_order = is_dense ? static_cast<const std::int32_t*>(b.plan_state) : nullptr;
@@ -288,16 +289,8 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
     float* g_v_next = b.qkv_v_peak_next + std::size_t(h0) * attn::head_dim;
     __nv_bfloat16* g_out = b.attn + std::size_t(h0) * attn::head_dim;
 
-    std::array<nn::Linear, 3> qkv_sub{};
-    if (G > 1) {
-      for (int p = 0; p < 3; ++p) {
-        const int row0 = p * k_inner + d0;
-        if (qkv_lin.has_branch() && !lora::try_slice_factors(qkv_lin.branch, row0, g_dim, br_sub[p]))
-          throw std::logic_error("run_qkv_chunked_attn: unslicable branch factor with head_groups > 1");
-        qkv_sub[p] = make_linear(linear::slice_rows(qkv_lin.w, precision.weights, row0, g_dim),
-                                 precision.weights, precision.linear, br_sub[p]);
-      }
-    }
+    QkvGroup qkv_sub{};
+    if (G > 1) qkv_sub.slice(qkv_lin, d0, g_dim, br_sub);
 
     auto feed_chunks = [&](auto&& consume_chunk, auto&& consume_tail) {
       perf::Range nvtx_lin("linear");
@@ -311,11 +304,7 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
           view = attn::chunked::QkvChunkView::interleaved(qkv.data, heads);
         } else {
           const nn::CodedTensor xq = qkv_lin.quantize_norm(g_ac, norm1, h, r0, len, qkv_hooks.tap_slot);
-          std::array<nn::Tensor<__nv_bfloat16>, 3> parts;
-          for (int p = 0; p < 3; ++p) {
-            parts[p] = g_ac.alloc<__nv_bfloat16>(len, g_dim);
-            qkv_sub[p].forward_coded(g_ac, xq, parts[p]);
-          }
+          const auto parts = qkv_sub.forward(g_ac, xq);
           view = attn::chunked::QkvChunkView::planar(parts[0].data, parts[1].data, parts[2].data, g_heads);
         }
         if (reuse_store)
@@ -380,7 +369,10 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
   const gpu::Precision& precision = model.profile.precision;
   const Buffers& b = model.buffers;
   const cudaStream_t stream = ac.stream;
-  perf::state().qkv_chunk.hit(false, b.qkv_chunk <= 0 ? "rows<=32k" : "bf16", false);
+  const perf::OffReason qkv_off = !linear::is_quantized(precision.weights) ? nn::k_off_bf16
+                                  : attention.qkv_chunk == 0               ? perf::k_off_user
+                                                                           : k_off_rows_le_32k;
+  perf::state().record_fusion("qkv_chunk", false, qkv_off);
 
   auto qkv_full = ac.alloc<__nv_bfloat16>(at.layout->rows, 3 * k_inner);
   {
@@ -699,16 +691,7 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
         } else {
           const int g_dim = g_heads * head_dim;
           const nn::CodedTensor xq = qkv_lin.quantize_norm(ac, ada, h_full, 0, len);
-          auto q_g = ac.alloc<__nv_bfloat16>(len, g_dim);
-          auto k_g = ac.alloc<__nv_bfloat16>(len, g_dim);
-          auto v_g = ac.alloc<__nv_bfloat16>(len, g_dim);
-          std::vector<lora::Factors> br_s;
-          for (int p_idx = 0; p_idx < 3; ++p_idx) {
-            (void)lora::try_slice_factors(blk.branch[0], p_idx * k_inner, g_dim, br_s);
-            const nn::Linear sub =
-                make_linear(linear::slice_rows(qkv_lin.w, format, p_idx * k_inner, g_dim), format, lin_path, br_s);
-            sub.forward_coded(ac, xq, p_idx == 0 ? q_g : (p_idx == 1 ? k_g : v_g));
-          }
+          QkvGroup::measure(ac, qkv_lin, xq, g_dim);
         }
       } else {
         qkv_lin.forward(ac, ada, h_full, ac.alloc<__nv_bfloat16>(rows, 3 * k_inner));
@@ -1062,9 +1045,9 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   g0.release();
 
   const bool fuse_gate = should_fuse_gate(model.profile);
-  const char* gate_off = !fused_quant ? "bf16" : "small_l2";
-  perf::state().attn_gate.hit(fuse_gate, gate_off, false);
-  perf::state().mlp_gate.hit(fuse_gate, gate_off, false);
+  const perf::OffReason gate_off = !fused_quant ? nn::k_off_bf16 : nn::k_off_small_l2;
+  perf::state().record_fusion("attn_gate", fuse_gate, gate_off);
+  perf::state().record_fusion("mlp_gate", fuse_gate, gate_off);
 
   {
     Ring::Guard g1;

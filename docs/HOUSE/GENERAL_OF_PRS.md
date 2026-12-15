@@ -31,6 +31,7 @@ Every new CLI/HTTP flag is permanent public API — bounce sloppy flag design at
 - **One intent = one plain-English flag:** Never ship two overlapping flags or internal engine jargon (`--lock-video` + `--v2a`, `mode=cond|mask`) when one user-facing verb expresses the intent.
 - **Collapse related knobs into one composable flag (never 4–7 top-level flags):** Sub-knobs belong as named modifiers on one feature flag, and every feature-specific flag MUST share its feature prefix (never leak unprefixed or stale flag names in error messages).
 - **No unreadable colon/`@`/`=` soup:** Default to the 99% use case cleanly (`--extend clip.mp4`), keeping optional overrides short and human-readable.
+- **Docs & skill parity:** Every PR adding a user-facing CLI flag MUST add a runnable example in `docs/cli.md` and update the relevant `skills/tela/` task doc before merge.
 
 | Pattern | Bad (Reject at Gate 0) | Good (Ship This) |
 | :--- | :--- | :--- |
@@ -49,7 +50,7 @@ Verify from first principles (code, roofline, memory math, real benchmarks):
 ### Gate 2 — Code, Correctness & `docs/CODING_STYLE.md` Audit
 Audit every changed file against **`docs/CODING_STYLE.md`** (§1–8) and `docs/PERF_ENGINEERING.md`:
 - **Structural Code Judo (`§1–2`):** Flag cascading `if/else` or flag matrices, unjustified `> 1,000`-line sprawl, hidden `this` state smuggling, non-atomic partial updates, thin wrappers, and layer-boundary leaks.
-- **Deduplication, Hygiene & Safety (`§1`, `§4–8`):** Flag copy-pasted CUDA/host helpers, zero-caller code, host test oracles in `native/src/`, prose/stale comments, stuttering names, unchecked CUDA calls, spill/race risks, `perf_lint` violations, and cross-arch (`86;89;120`, plus compile-only `75` legacy guard for `sm_75`-capable kernels — `sm_75` GPUs are unsupported per `README.md`) or Windows MSVC breakage.
+- **Deduplication, Hygiene & Safety (`§1`, `§4–8`):** Flag copy-pasted CUDA/host helpers, zero-caller code, host test oracles in `native/src/`, prose/stale comments, stuttering names, unchecked CUDA calls, spill/race risks, `perf_lint` violations, and cross-arch (`86;89;120`, plus `75` when editing `sm_75`-capable kernels — `sm_75` is supported for self-builds per `README.md`; release fatbins stay `86;89;120`) or Windows MSVC breakage.
 
 ### Gate 3 — Ruthless Score (`0.0–10.0`) & 4-Outcome Escalation Matrix
 Score five equal dimensions (`0–2` each): **(1)** Problem Validity & Proof, **(2)** Design & Maintainability, **(3)** Code Style & Hygiene, **(4)** Correctness & Edge Cases, **(5)** Verification & Tests.

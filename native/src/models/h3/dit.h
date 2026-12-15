@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/heap.h"
+#include "core/perf.h"
 #include "core/ring.h"
 #include "engine/options.h"
 #include "gpu/profile.h"
@@ -33,6 +34,11 @@
 #include <vector>
 
 namespace tela::model {
+
+inline constexpr perf::OffReason k_off_rows_le_32k{"rows<=32k", false}, k_off_ref_lora{"ref_lora", false},
+    k_off_slg{"slg", false}, k_off_controlnet{"controlnet", false}, k_off_reuse_cache{"reuse_cache", false};
+inline constexpr perf::OffReason k_off_spark_reblock{"spark_reblock", true},
+    k_off_streamed_branch{"streamed_branch", true};
 
 inline constexpr plan::ModelDims k_plan_dims{block_count, heads, head_dim, hidden};
 
@@ -86,7 +92,7 @@ struct Request {
 };
 
 struct Result {
-  std::vector<float> video, audio;
+  std::vector<float> video, audio, audio_state;
   double refiner_ms = 0;
   std::vector<double> step_ms;
   std::vector<std::uint8_t> dwd_frames;
@@ -141,6 +147,7 @@ struct Weights {
   const float* inv_freq = nullptr;
   const __nv_bfloat16* head_norm = nullptr;
   bool has_audio = true;
+  bool adaln_unpruned = false;
   StepHead head;
   std::vector<lora::Factors> branch_factors;
   std::uint64_t branch_generation = 0;
@@ -288,6 +295,7 @@ struct W4A4LoadOptions {
   std::filesystem::path explicit_models_dir;
   std::filesystem::path spill_dir;
   std::size_t vram_budget = 0;
+  bool force_host_refiner = false;
   bool nvfp4_hadamard = false;
   CalibrateProgress on_calibrate;
   std::vector<float> dial_condition_bias;

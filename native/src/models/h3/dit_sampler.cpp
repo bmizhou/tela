@@ -982,9 +982,9 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
       if (pk < best_peak) { best_peak = pk; chosen_idx = int(i); }
     }
     resident = plan.has_blocks ? 0 : block_count;
-    log("dit_stream",
-        std::format("warning: tight VRAM even at resident=0 (peak_mib={:.1f} usable_mib={:.1f})",
-                    double(best_peak) / (1024.0 * 1024.0), double(plan.budget) / (1024.0 * 1024.0)));
+    warn("dit_stream",
+         std::format("tight VRAM even at resident=0 (peak_mib={:.1f} usable_mib={:.1f})",
+                     double(best_peak) / (1024.0 * 1024.0), double(plan.budget) / (1024.0 * 1024.0)));
   }
 
   const bool streaming = plan.has_blocks && resident < block_count;
@@ -1073,11 +1073,13 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
   }
 
   const std::size_t peak_mib =
-      (keep_bytes + branch_keep + model.arena.capacity() + plan.extra_vram[std::size_t(chosen_idx)] + vram::k_ctx_overhead_bytes) >> 20;
-  perf::state().set_vram_plan(std::format(
-      "resident={}/{},ring={},qkv_chunk={},head_groups={},branch_stream={},peak_mib={}",
-      resident, block_count, k_ring_names[int(model.buffers.ring_mode)], model.buffers.qkv_chunk,
-      model.buffers.head_groups, model.buffers.branch_streamed ? "on" : "off", peak_mib));
+      (keep_bytes + branch_keep + controlnet::mapped_bytes(model) + model.arena.capacity() +
+       plan.extra_vram[std::size_t(chosen_idx)] + vram::k_ctx_overhead_bytes) >> 20;
+  perf::state().set_field(
+      "vram_plan",
+      std::format("resident={}/{},ring={},qkv_chunk={},head_groups={},branch_stream={},peak_mib={}",
+                  resident, block_count, k_ring_names[int(model.buffers.ring_mode)], model.buffers.qkv_chunk,
+                  model.buffers.head_groups, model.buffers.branch_streamed ? "on" : "off", peak_mib));
 }
 
 void run_denoise_loop(Model& model, const Request& request, const plan::Settings& attention,
@@ -1085,6 +1087,9 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
                       DwdCapture& dwd_capture, Result& result, const TimerEvents& timer, cudaStream_t stream) {
   if (has_dwd && has_cfg)
     throw std::runtime_error("dwd_adapter: --dwd-adapter does not support CFG (--cfg > 1.0); use --cfg 1.0 or omit --dwd-adapter");
+  if (has_dwd && model.weights.adaln_unpruned)
+    throw std::runtime_error(
+        "dwd_adapter: --dwd-adapter requires a pruned H3 checkpoint; use a pruned checkpoint or convert via `tela quantize`");
   Buffers& b = model.buffers;
   b.video_locked = detail::is_video_locked(request);
   const int steps = int(request.sigmas.size()) - 1;
@@ -1203,12 +1208,11 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
       const StepCoeffs sc = substep_coeffs(request.sampler, request.sigmas, step);
       steps::linear(b.denoised, b.x, nullptr, nullptr, nullptr, floats, {sc.w0, sc.c_x, 0.f, 0.f, 0.f}, stream);
       eval_model(eval_idx + 1, evals[std::size_t(eval_idx + 1)], b.denoised, !stop_here && step == steps - 1);
-      if (!stop_here)
-        step_sampler_staged(request, b.latents, step, b.denoised, b.res_prev, nullptr, b.x, stream, &noise_stage);
-    } else if (!stop_here) {
-      if (step + 1 < run_steps) cache.snapshot(b, stream);
+      step_sampler_staged(request, b.latents, step, b.denoised, b.res_prev, nullptr, b.x, stream, &noise_stage);
+    } else {
+      if (!stop_here && step + 1 < run_steps) cache.snapshot(b, stream);
       step_sampler_staged(request, b.latents, step, b.denoised, hist.d1(step), hist.d2(step), b.x, stream, &noise_stage);
-      if (step + 1 < run_steps && history_count(request.sampler) > 0) hist.push(b.denoised, floats, stream);
+      if (!stop_here && step + 1 < run_steps && history_count(request.sampler) > 0) hist.push(b.denoised, floats, stream);
     }
     cache.consec_skips = 0;
   };
@@ -1271,13 +1275,12 @@ plan::Settings effective_step_attention(const Request& request, const plan::Sett
     out.reuse_adaptive = false;
     if (out.step_cache == plan::StepCache::reuse) out.step_cache = plan::StepCache::off;
     if (log_disable && dropped)
-      log("[tela:perf]", "event=dynamic_layout_cache_disable reason=keyframe_until impact=ref_cache_and_reuse_off");
+      perf::state().note("dynamic_layout_cache_disable", "keyframe_until disables ref_cache and reuse");
   }
   if (stage_count(request.sampler) > 1 &&
       (out.step_cache == plan::StepCache::tea || out.step_cache == plan::StepCache::taylor)) {
     out.step_cache = plan::StepCache::off;
     if (log_disable) {
-      log("[tela:perf]", "event=multistage_step_cache_disable reason=res_2s impact=tea_taylor_step_cache_off");
       perf::state().note("step_cache_off", "res_2s 2-stage RK disables tea/taylor step-cache");
     }
   }
@@ -1366,19 +1369,18 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
   DwdCapture dwd_capture{};
   run_denoise_loop(model, request, eff_attn, evals, has_cfg, has_dwd, cfg, dwd_cap_arena, dwd_capture, result, timer,
                    stream);
-  if (!perf::state().pdl.seen.load(std::memory_order_acquire))
-    perf::state().pdl.record_off(model.profile.facts.cc < 90 ? "sm<90" : "not_enabled");
-  if (!perf::state().l2_pin.seen.load(std::memory_order_acquire))
-    perf::state().l2_pin.record_off(model.profile.facts.persisting_l2_max == 0 ? "unsupported" : "not_enabled");
 
   const float* out_src = (request.stop_after_step > 0) ? b.denoised : b.x;
   result.video.resize(video_floats);
   result.audio.resize(floats - video_floats);
+  if (request.stop_after_step > 0 && floats > video_floats) result.audio_state.resize(floats - video_floats);
   {
     gpu::StreamSyncGuard d2h_guard{stream};
     CUDA_CHECK(cudaMemcpyAsync(result.video.data(), out_src, video_floats * sizeof(float), cudaMemcpyDeviceToHost, stream));
     if (!result.audio.empty())
       CUDA_CHECK(cudaMemcpyAsync(result.audio.data(), out_src + video_floats, result.audio.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    if (!result.audio_state.empty())
+      CUDA_CHECK(cudaMemcpyAsync(result.audio_state.data(), b.x + video_floats, result.audio_state.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
     plan::sync(model.plan);
     if (model.ref_lora) model.ref_lora->sync();
     gpu::sync_download(stream);

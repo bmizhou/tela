@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <format>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -221,8 +222,9 @@ void apply_text_quant(Options& options, std::string_view raw_value, std::string_
   static constexpr TextQuantSpec k_specs[] = {
       {"auto", text_encoder::WeightPrecision::int8, k_text_int8_file, false},
       {"int8", text_encoder::WeightPrecision::int8, k_text_int8_file, true},
-      {"int4", text_encoder::WeightPrecision::int4, k_text_int8_file, true},
+      {"int4", text_encoder::WeightPrecision::w4a8, k_text_w4a8_file, true},
       {"w4a8", text_encoder::WeightPrecision::w4a8, k_text_w4a8_file, true},
+      {"w4a16", text_encoder::WeightPrecision::int4, k_text_int8_file, true},
       {"nvfp4", text_encoder::WeightPrecision::nvfp4, k_text_nvfp4_file, true},
       {"nvfp4a8", text_encoder::WeightPrecision::nvfp4a8, k_text_nvfp4_file, true},
       {"bf16", text_encoder::WeightPrecision::bf16, k_text_bf16_file, true},
@@ -234,7 +236,7 @@ void apply_text_quant(Options& options, std::string_view raw_value, std::string_
     if (!options.has_explicit_text_encoder) options.text_encoder = sp.default_file;
     return;
   }
-  fail("quant", raw_value, "text must be one of auto int8 int4 w4a8 nvfp4 nvfp4a8 bf16");
+  fail("quant", raw_value, "text must be one of auto int8 int4 w4a8 w4a16 nvfp4 nvfp4a8 bf16");
 }
 
 void apply_h3_quant(Options& options, std::string_view value) {
@@ -251,9 +253,13 @@ void apply_h3_quant(Options& options, std::string_view value) {
         {"int8", vae::DecodePrecision::int8},
         {"int8:bf16", vae::DecodePrecision::int8_bf16},
         {"int4", vae::DecodePrecision::int4},
+        {"fp16", vae::DecodePrecision::fp16},
     };
     options.vae_decode_precision = named("quant", value, k_dec, type);
-    if (!options.has_explicit_video_vae_decode) options.video_vae_decode = k_vae_int8_file;
+    options.has_explicit_vae_decode_precision = true;
+    if (!options.has_explicit_video_vae_decode)
+      options.video_vae_decode =
+          (options.vae_decode_precision == vae::DecodePrecision::fp16) ? k_vae_fp16_file : k_vae_int8_file;
   } else if (part == "text") {
     apply_text_quant(options, value, type);
   } else {
@@ -330,8 +336,7 @@ void apply_ref_lora(Options& options, std::string_view key, std::string_view val
     options.codec_opsd.lora.clear();
     return;
   }
-  const std::size_t sep = value.find_last_of("/\\");
-  const std::size_t base_start = (sep == std::string_view::npos) ? 0 : sep + 1;
+  const std::size_t base_start = parse::path_modifier_start(value);
   const std::vector<std::string_view> tail = split(value.substr(base_start), ':');
   if (tail[0].empty() || tail.size() != 3 || ascii_lower(tail[2]) != "ref")
     fail(key, value, "wanted file[:strength[:fold|branch|ref]]");
@@ -382,7 +387,9 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
   } else if (key == "video-vae-decode") {
     set_path(options.video_vae_decode, key, value);
     options.has_explicit_video_vae_decode = true;
-    if (options.vae_decode_precision == vae::DecodePrecision::int4)
+    options.has_explicit_vae_decode_precision = false;
+    if (options.vae_decode_precision == vae::DecodePrecision::int4 ||
+        options.vae_decode_precision == vae::DecodePrecision::fp16)
       options.vae_decode_precision = vae::DecodePrecision::int8;
   } else if (key == "image-vae") {
     const std::string low = ascii_lower(value);
@@ -413,6 +420,9 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     options.pack.resume_step = parse_nonneg_int(key, value);
   } else if (key == "plato-key") {
     set_opt_path(options.plato_key, key, value);
+  } else if (key == "refiner-residency") {
+    static constexpr std::pair<std::string_view, bool> k_residency[] = {{"auto", false}, {"host", true}};
+    options.force_host_refiner = named(key, value, k_residency, ascii_lower(value));
   } else if (key == "window-frames") {
     options.window_frames = parse_nonneg_int(key, value);
   } else if (key == "window-overlap") {
@@ -617,6 +627,7 @@ void apply_h3_pair(Options& options, std::string_view pair, ParseState& state) {
       if (!state.in_auto_preset) options.has_explicit_knots = true;
     } else if (norm == "megapixels") {
       options.pack.megapixels = options.megapixels;
+      options.pack.has_explicit_megapixels = options.has_explicit_megapixels;
     } else if (norm == "prompt-refs") {
       options.pack.prompt_refs = options.prompt_refs;
     }
@@ -680,6 +691,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"step-cache", K::text, H::allow},
       {"step-cache-thresh", K::number, H::allow},
       {"step-cache-alpha", K::number, H::allow},
+      {"refiner-residency", K::text, H::deny},
       {"qkv-chunk", K::text, H::deny},
       {"swiglu-quant", K::flag, H::allow},
       {"reuse-schedule", K::text, H::allow},
@@ -821,13 +833,17 @@ std::filesystem::path find_default_text_encoder(std::span<const parse::ModelRoot
 }
 
 text_encoder::WeightPrecision resolve_text_precision(const Options& options, bool has_fp4) {
-  if (options.has_explicit_text_precision) return options.text_precision;
   std::error_code ec;
   if (!options.text_encoder.empty() && std::filesystem::exists(options.text_encoder, ec) && !ec) {
     std::optional<Safetensors> st;
     try {
       st.emplace(options.text_encoder);
     } catch (const std::exception&) {
+      return options.text_precision;
+    }
+    if (options.has_explicit_text_precision) {
+      if (!text_encoder::is_nvfp4_precision(options.text_precision) && text_encoder::is_w4a8_checkpoint(*st))
+        return text_encoder::WeightPrecision::w4a8;
       return options.text_precision;
     }
     if (text_encoder::is_nvfp4_checkpoint(*st)) {
@@ -838,6 +854,24 @@ text_encoder::WeightPrecision resolve_text_precision(const Options& options, boo
     return text_encoder::WeightPrecision::int8;
   }
   return options.text_precision;
+}
+
+void resolve_text_encoder(Options& opts, std::span<const parse::ModelRoot> roots, bool has_fp4, bool emit_log) {
+  namespace fs = std::filesystem;
+  if (!opts.has_explicit_text_encoder) {
+    if (!opts.has_explicit_text_precision) {
+      opts.text_encoder = find_default_text_encoder(roots, has_fp4);
+    } else if (text_encoder::is_nvfp4_precision(opts.text_precision)) {
+      std::error_code ec;
+      if (!fs::is_regular_file(parse::resolve_model(opts.text_encoder, "text_encoders", roots, "text_encoder", false, false),
+                               ec)) {
+        const fs::path awq = parse::resolve_model(k_text_nvfp4_awq_file, "text_encoders", roots, "text_encoder", false, false);
+        if (fs::is_regular_file(awq, ec)) opts.text_encoder = awq;
+      }
+    }
+  }
+  opts.text_encoder = parse::resolve_model(opts.text_encoder, "text_encoders", roots, "text_encoder", false, emit_log);
+  opts.text_precision = resolve_text_precision(opts, has_fp4);
 }
 
 std::filesystem::path find_default_image_vae(std::span<const parse::ModelRoot> roots) {
@@ -851,6 +885,14 @@ void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, b
   opts.video_vae_decode = parse::resolve_model(opts.video_vae_decode, "vae", roots, "video_vae_decode", false, emit_log);
   if (!opts.has_explicit_video_vae && !fs::exists(opts.video_vae) && fs::exists(opts.video_vae_decode))
     opts.video_vae = opts.video_vae_decode;
+  std::error_code dec_ec;
+  if (!opts.has_explicit_vae_decode_precision && fs::is_regular_file(opts.video_vae_decode, dec_ec) && !dec_ec) {
+    try {
+      if (vae::Decoder::is_float_checkpoint(Safetensors(opts.video_vae_decode)))
+        opts.vae_decode_precision = vae::DecodePrecision::fp16;
+    } catch (const std::exception&) {
+    }
+  }
   if (include_image_vae) {
     if (opts.image_vae == "auto") opts.image_vae = find_default_image_vae(roots);
     else if (!opts.image_vae.empty())
@@ -878,6 +920,7 @@ engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {
       .device = o.device,
       .spill_dir = o.spill_dir,
       .prompt_dir = refmod_only ? std::filesystem::path{} : (parse::default_cache_dir() / "prompts"),
+      .is_oneshot = o.is_oneshot,
   };
 }
 
@@ -919,6 +962,7 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
   if (!common.has_explicit_spill_dir && !common.spill_dir.empty()) opts.spill_dir = common.spill_dir;
   if (!common.has_explicit_gpu_limit) opts.gpu_limit = common.gpu_limit;
   if (!common.has_explicit_preload_codecs) opts.is_preload_codecs = common.is_preload_codecs;
+  opts.is_oneshot = common.is_oneshot;
   return opts;
 }
 
@@ -968,6 +1012,29 @@ const char* apply_head_defaults(Options& options, const StepHead& head, bool has
   }
   if (!has_audio && !options.has_explicit_megapixels) options.pack.megapixels = 16.0;
   return src;
+}
+
+std::string low_step_no_lora_warning(const Options& options, const StepHead& head) {
+  const int steps = options.pack.knots.size() > 1 ? int(options.pack.knots.size()) - 1 : options.steps;
+  if (steps <= 0 || steps > 10) return {};
+  if (!options.dwd_adapter.empty() || options.pack.denoise < 0.999f || !options.dub.empty() ||
+      options.pack.is_lock_video || options.pack.is_remake)
+    return {};
+  if (head.kind != HeadKind::plain) return {};
+  if (std::any_of(options.loras.begin(), options.loras.end(), [](const lora::File& f) { return f.strength != 0.f; }))
+    return {};
+  const std::string fname = ascii_lower(options.checkpoint.filename().string());
+  static constexpr std::string_view k_fast_tags[] = {
+      "fasth3", "fast_h3", "fast-h3", "pdd", "turbo", "pika", "4step", "4_step", "4-step",
+      "6step",  "6_step",  "6-step",  "8step", "8_step", "8-step", "distill"};
+  for (const std::string_view tag : k_fast_tags)
+    if (fname.find(tag) != std::string::npos) return {};
+  const std::string ckpt =
+      options.checkpoint.empty() ? std::string("base H3 checkpoint") : options.checkpoint.filename().string();
+  return std::format(
+      "running {} steps on {} with no LoRA can produce under-denoised video and quiet audio; "
+      "pair with a turbo/distilled LoRA (or --dwd-adapter / FastH3-Omni), or raise --steps to 20-30 with --cfg.",
+      steps, ckpt);
 }
 
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& options) {
