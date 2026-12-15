@@ -1154,17 +1154,29 @@ void run_joint_phase(Model& model, const Request& base, std::span<const ContextW
   }
 
   auto eval_joint_stage = [&](int eidx, const EvalPoint& ev, const std::vector<float>& src_v,
-                              const std::vector<float>& src_a, double& seam_sum, double& seam_max, int& seam_pairs) {
+                              const std::vector<float>& src_a, double& seam_sum, double& seam_max, int& seam_pairs,
+                              int sub_idx = 1, int sub_total = 1) {
     std::fill(acc_video.begin(), acc_video.end(), 0.f);
     std::fill(w_video.begin(), w_video.end(), 0.f);
     if (!ctx.audio_forced && ctx.total_a_floats > 0) {
       std::fill(acc_audio.begin(), acc_audio.end(), 0.f);
       std::fill(w_audio.begin(), w_audio.end(), 0.f);
     }
+    auto last_retire_t = std::chrono::steady_clock::now();
     auto retire = [&](std::size_t r_wi, int r_slot) {
       const ContextWindow& rw = windows[r_wi];
       WinSlot& rsl = slots.s[r_slot];
       gpu::sync_download(rsl.d2h_ev);
+      const auto now_t = std::chrono::steady_clock::now();
+      const double win_ms = std::chrono::duration<double, std::milli>(now_t - last_retire_t).count();
+      last_retire_t = now_t;
+      if (sub_total > 1) {
+        log("window_substep", std::format("phase=joint step={}/{} sub={}/{} window={}/{} ms={:.1f}",
+                                          ev.step + 1, ctx.steps, sub_idx, sub_total, r_wi + 1, windows.size(), win_ms));
+      } else {
+        log("window_substep", std::format("phase=joint step={}/{} window={}/{} ms={:.1f}",
+                                          ev.step + 1, ctx.steps, r_wi + 1, windows.size(), win_ms));
+      }
       if (r_wi > 0) {
         const double l1 = overlap_rel_l1(prev_den_v.data(), windows[r_wi - 1].video_begin, ctx.win_t, rsl.den_v, rw.video_begin, ctx.win_t, ctx.hw);
         seam_sum += l1; seam_max = std::max(seam_max, l1); ++seam_pairs;
@@ -1231,7 +1243,8 @@ void run_joint_phase(Model& model, const Request& base, std::span<const ContextW
     double seam_sum = 0.0, seam_max = 0.0;
     int seam_pairs = 0;
 
-    eval_joint_stage(eval_idx, ctx.evals[std::size_t(eval_idx)], x_video, x_audio, seam_sum, seam_max, seam_pairs);
+    eval_joint_stage(eval_idx, ctx.evals[std::size_t(eval_idx)], x_video, x_audio, seam_sum, seam_max, seam_pairs,
+                     1, sub ? 2 : 1);
     if (sub) {
       d1_video = acc_video;
       d1_audio = acc_audio;
@@ -1239,7 +1252,7 @@ void run_joint_phase(Model& model, const Request& base, std::span<const ContextW
       for (std::size_t i = 0; i < ctx.total_v_floats; ++i) x_mid_video[i] = sc.c_x * x_video[i] + sc.w0 * d1_video[i];
       for (std::size_t i = 0; i < ctx.total_a_floats; ++i) x_mid_audio[i] = sc.c_x * x_audio[i] + sc.w0 * d1_audio[i];
       eval_joint_stage(eval_idx + 1, ctx.evals[std::size_t(eval_idx + 1)], x_mid_video, x_mid_audio, seam_sum, seam_max,
-                       seam_pairs);
+                       seam_pairs, 2, 2);
       apply_host_step(base, ctx, step, step_coeffs(base.sampler, base.sigmas, step, base.shift_video),
                       acc_video, acc_audio, &d1_video, &d1_audio, x_video, x_audio);
     } else {
