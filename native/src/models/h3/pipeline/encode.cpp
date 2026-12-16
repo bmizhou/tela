@@ -253,7 +253,7 @@ engine::Encoders make_encoders(const model::Options& opts, model::Model& model, 
 
 engine::Prompt prompt_for_window(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                  const RenderState& s, const EncodeContext& ctx, const char* prompt_text,
-                                 int window_index = -1) {
+                                 int window_index = -1, int guide_frame_offset = 0) {
   tela_inputs in = s.eff;
   in.prompt = prompt_text;
   engine::Geometry g = s.geometry;
@@ -262,7 +262,7 @@ engine::Prompt prompt_for_window(const model::Options& opts, model::Model& model
   ensure_vram(model, opts.device, opts.vram_budget_bytes, ctx.stream,
               codecs.encode_scratch_bytes(g, true, false, false, false, false), std::size_t(512) << 20);
   return codecs.encode_prompt(in, g, model.arena, ctx.stream, opts.is_cache, ctx.gazes, false, ctx.picture_label,
-                              ctx.keyframes, window_index, ctx.presented_refmods);
+                              ctx.keyframes, window_index, ctx.presented_refmods, guide_frame_offset);
 }
 
 ConditioningResult run_conditioning(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
@@ -316,7 +316,8 @@ ConditioningResult run_conditioning(const model::Options& opts, model::Model& mo
 }
 
 std::vector<engine::Prompt> window_prompts(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
-                                           RenderState& s, cudaStream_t stream, engine::RenderResult& out) {
+                                           RenderState& s, cudaStream_t stream, engine::RenderResult& out,
+                                           const engine::Encoded* src_encoded = nullptr) {
   std::vector<engine::Prompt> win_prompts;
   if (!s.eff.prompt) return win_prompts;
   const std::string_view prompt_sv(s.eff.prompt);
@@ -334,19 +335,24 @@ std::vector<engine::Prompt> window_prompts(const model::Options& opts, model::Mo
                                beats.beat_count > n_win ? "trailing beats will be dropped"
                                                         : "last beat will repeat for remaining windows"));
   }
+  const int win_px_len = engine::window_pixel_frames(s.wplan.window_t);
   const bool has_beats = beats.texts.size() == s.wplan.windows.size();
   const bool has_scoped_refs =
       std::any_of(s.geometry.guides.begin(), s.geometry.guides.end(),
                   [](const engine::GuideGeometry& gg) { return gg.window_mask != 0; }) ||
       std::any_of(s.geometry.sheets.begin(), s.geometry.sheets.end(),
                   [](const engine::SheetGeometry& sh) { return sh.window_mask != 0; });
-  if (!has_beats && !has_scoped_refs) return win_prompts;
+  const bool has_long_guide =
+      !s.geometry.is_remake &&
+      std::any_of(s.geometry.guides.begin(), s.geometry.guides.end(),
+                  [&](const engine::GuideGeometry& gg) { return gg.frames > win_px_len; });
+  if (!has_beats && !has_scoped_refs && !has_long_guide) return win_prompts;
 
   const EncodeContext ctx{
       .stream = stream,
       .gazes = nullptr,
       .keyframes = s.keyframes.empty() ? nullptr : &s.keyframes,
-      .prompt_frames = engine::window_pixel_frames(s.wplan.window_t),
+      .prompt_frames = win_px_len,
       .capture_saliency = false,
       .picture_label = model.weights.has_audio ? model::prompt_format::k_video_picture_label
                                                : model::prompt_format::k_image_picture_label,
@@ -355,12 +361,18 @@ std::vector<engine::Prompt> window_prompts(const model::Options& opts, model::Mo
   const auto sp_t0 = Clock::now();
   win_prompts.reserve(s.wplan.windows.size());
   for (std::size_t wi = 0; wi < s.wplan.windows.size(); ++wi) {
+    const int win_px_begin = (s.wplan.windows[wi].video_begin / 5) * 17;
+    if (wi == 0 && !has_beats && !has_scoped_refs && win_px_begin == 0 && src_encoded) {
+      win_prompts.push_back(src_encoded->prompt);
+      continue;
+    }
     const char* text = has_beats ? beats.texts[wi].c_str() : s.eff.prompt;
-    win_prompts.push_back(prompt_for_window(opts, model, codecs, s, ctx, text, int(wi)));
+    win_prompts.push_back(prompt_for_window(opts, model, codecs, s, ctx, text, int(wi), win_px_begin));
   }
   const double sp_ms = since_ms(sp_t0);
   s.prompt_ms += sp_ms, out.encode_ms += sp_ms;
-  log("context_window_prompts", std::format("windows={} ms={:.1f}", win_prompts.size(), sp_ms));
+  log("context_window_prompts", std::format("windows={} guide_sliced={} ms={:.1f}", win_prompts.size(),
+                                            has_long_guide ? "on" : "off", sp_ms));
   return win_prompts;
 }
 
@@ -493,7 +505,7 @@ void pack_request_from_encoded(const model::Options& opts, model::Model& model, 
   }
   if (opts.spectral.active()) throw engine::ValidationError("spectral: is incompatible with windowed mode", "spectral");
 
-  const std::vector<engine::Prompt> win_prompts = window_prompts(opts, model, codecs, s, stream, out);
+  const std::vector<engine::Prompt> win_prompts = window_prompts(opts, model, codecs, s, stream, out, src_encoded);
   s.wpacked = engine::pack_windows(*src_encoded, s.eff, s.eff_pack, s.wplan, opts.is_window_rope_global, win_prompts);
   const int steps = std::max(1, int(s.wpacked.base_request.sigmas.size()) - 1);
   s.window_schedule = engine::resolve_window_schedule(opts.window_blend, steps, has_guide);

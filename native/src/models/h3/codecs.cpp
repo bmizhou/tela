@@ -882,7 +882,7 @@ PresentedRefMods Codecs::present_refmods(std::span<const RefModBlock> refmods, A
 Prompt Codecs::encode_prompt(const tela_inputs& in, const Geometry& g, Arena& arena, cudaStream_t stream,
                              bool use_prefix_cache, const GazeSet* gazes, bool capture_saliency,
                              std::string_view picture_label, const KeyframeInputs* keyframes, int window_index,
-                             const PresentedRefMods* presented_refmods) {
+                             const PresentedRefMods* presented_refmods, int guide_frame_offset) {
 
   const std::vector<tela_picture> pics = checked_sheets(in, g, "encode_prompt");
   const std::vector<tela_video> guides = checked_guides(in, g, "encode_prompt");
@@ -986,10 +986,15 @@ Prompt Codecs::encode_prompt(const tela_inputs& in, const Geometry& g, Arena& ar
     if (!window_scope_includes(gg.window_mask, window_index)) continue;
     int sampled_count = 0;
     if (gg.frames > 0 && v.rgb) {
+      const int avail_frames = std::max(0, v.frames);
+      const int start_f = (guide_frame_offset > 0 && avail_frames > gg.frames)
+                              ? std::min(guide_frame_offset, avail_frames - gg.frames)
+                              : 0;
+      const int end_f = std::min(avail_frames, start_f + gg.frames);
       const std::size_t raw_frame_bytes = std::size_t(v.height) * v.width * 3;
       std::vector<std::uint8_t> raw_sampled;
-      raw_sampled.reserve(std::size_t((gg.frames + 11) / 12) * raw_frame_bytes);
-      for (int f = 0; f < gg.frames; f += 12, ++sampled_count) {
+      raw_sampled.reserve(std::size_t((std::max(0, end_f - start_f) + 11) / 12) * raw_frame_bytes);
+      for (int f = start_f; f < end_f; f += 12, ++sampled_count) {
         const std::uint8_t* src = v.rgb + std::size_t(f) * raw_frame_bytes;
         raw_sampled.insert(raw_sampled.end(), src, src + raw_frame_bytes);
       }

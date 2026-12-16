@@ -395,7 +395,7 @@ class Codecs {
                        bool use_prefix_cache = true, const GazeSet* gazes = nullptr, bool capture_saliency = false,
                        std::string_view picture_label = "<Picture %d>: ",
                        const KeyframeInputs* keyframes = nullptr, int window_index = -1,
-                       const PresentedRefMods* presented_refmods = nullptr);
+                       const PresentedRefMods* presented_refmods = nullptr, int guide_frame_offset = 0);
   PresentedRefMods present_refmods(std::span<const RefModBlock> refmods, Arena& arena, cudaStream_t stream) const;
   std::vector<Sheet> encode_sheets(const tela_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
   std::vector<Keyframe> encode_keyframes(const KeyframeInputs& keyframes, const Geometry& geometry, Arena& arena,
