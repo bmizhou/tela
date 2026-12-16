@@ -88,7 +88,7 @@ void remux_video_with_audio(const std::filesystem::path& src_video, const float*
                             const std::filesystem::path& out_path, std::string_view metadata_comment = {});
 std::vector<std::uint8_t> encode_png(const std::uint8_t* rgb, int width, int height);
 void write_image(const tela_outputs& outputs, const std::filesystem::path& image,
-                 std::string_view metadata_json = {});
+                 std::string_view metadata_json = {}, int compression = -1);
 void concat_clips(std::span<const std::filesystem::path> inputs, const std::filesystem::path& mp4,
                   const VideoEncodeOptions& encode = {}, std::string_view metadata_comment = {});
 std::optional<std::string> read_png_metadata(const std::filesystem::path& png);
