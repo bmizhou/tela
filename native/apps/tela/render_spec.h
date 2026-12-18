@@ -46,6 +46,12 @@ struct BadRequest : std::runtime_error {
 
 using PreviewFn = std::function<void(std::vector<std::uint8_t> png, int width, int height, int step, int steps)>;
 
+struct VideoEncodeFlags {
+  bool has_crf = false;
+  bool has_codec = false;
+  bool has_preset = false;
+};
+
 struct RenderSpec {
   std::string prompt, prompt_neg, model, size, out;
   std::vector<std::string> refs, options;
@@ -54,7 +60,7 @@ struct RenderSpec {
   float cfg = 0.0f;
   std::uint64_t seed = 0;
   engine::VideoEncodeOptions video_encode{};
-  bool has_crf = false;
+  VideoEncodeFlags video_flags{};
   PreviewFn on_preview;
   int output_compression = -1;
 };
