@@ -61,6 +61,6 @@ Request make_window_request(const Request& base, std::span<const ContextWindow> 
 
 Result render_windowed(Model& model, const Request& base, std::span<const ContextWindow> windows,
                        const plan::Settings& attention, cudaStream_t stream, int seq_steps,
-                       const std::filesystem::path& checkpoint_path = {});
+                       const std::filesystem::path& checkpoint_path = {}, float carry_damp = 0.f);
 
 }

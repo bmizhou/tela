@@ -694,15 +694,51 @@ void upload_cond_tail(const Buffers& b, const WindowContext& ctx, const ContextW
   }
 }
 
-void copy_carry_d2d(const Buffers& b, const WindowContext& ctx, const ContextWindow& prev, const ContextWindow& win,
-                    cudaStream_t stream) {
+void copy_carry_d2d(const Buffers& b, const Request& base, const WindowContext& ctx, const ContextWindow& prev,
+                    const ContextWindow& win, float carry_damp, cudaStream_t stream) {
   if (!win.pin_video.empty()) {
     const int src_v = (win.video_begin + win.pin_video.begin) - prev.video_begin;
+    const int carry_t = win.pin_video.len();
     const std::size_t pitch = std::size_t(ctx.win_t) * ctx.hw * sizeof(float);
-    const std::size_t width = std::size_t(win.pin_video.len()) * ctx.hw * sizeof(float);
-    CUDA_CHECK(cudaMemcpy2DAsync(b.latents.clean + std::size_t(win.pin_video.begin) * ctx.hw, pitch,
-                                 b.denoised + std::size_t(src_v) * ctx.hw, pitch, width, latent_channels,
-                                 cudaMemcpyDeviceToDevice, stream));
+    const std::size_t width = std::size_t(carry_t) * ctx.hw * sizeof(float);
+    if (carry_damp > 0.f && base.video_h > 0 && base.video_w > 0) {
+      const int H = base.video_h, W = base.video_w;
+      const std::size_t total = std::size_t(latent_channels) * std::size_t(carry_t) * std::size_t(ctx.hw);
+      std::vector<float> src_buf(total), dst_buf(total);
+      CUDA_CHECK(cudaMemcpy2DAsync(src_buf.data(), width, b.denoised + std::size_t(src_v) * ctx.hw, pitch, width,
+                                   latent_channels, cudaMemcpyDeviceToHost, stream));
+      gpu::sync_download(stream);
+      const float keep = 1.f - carry_damp;
+      const float k_blur = carry_damp * (1.f / 16.f);
+      for (int c = 0; c < latent_channels; ++c) {
+        for (int t = 0; t < carry_t; ++t) {
+          const float* sp = src_buf.data() + (std::size_t(c) * carry_t + std::size_t(t)) * ctx.hw;
+          float* dp = dst_buf.data() + (std::size_t(c) * carry_t + std::size_t(t)) * ctx.hw;
+          for (int y = 0; y < H; ++y) {
+            const int ym = y > 0 ? y - 1 : 0;
+            const int yp = y + 1 < H ? y + 1 : H - 1;
+            const float* rm = sp + std::size_t(ym) * W;
+            const float* r0 = sp + std::size_t(y) * W;
+            const float* rp = sp + std::size_t(yp) * W;
+            float* out_r = dp + std::size_t(y) * W;
+            for (int x = 0; x < W; ++x) {
+              const int xm = x > 0 ? x - 1 : 0;
+              const int xp = x + 1 < W ? x + 1 : W - 1;
+              const float b3 = 4.f * r0[x] + 2.f * (rm[x] + rp[x] + r0[xm] + r0[xp]) +
+                               (rm[xm] + rm[xp] + rp[xm] + rp[xp]);
+              out_r[x] = keep * r0[x] + k_blur * b3;
+            }
+          }
+        }
+      }
+      CUDA_CHECK(cudaMemcpy2DAsync(b.latents.clean + std::size_t(win.pin_video.begin) * ctx.hw, pitch, dst_buf.data(),
+                                   width, width, latent_channels, cudaMemcpyHostToDevice, stream));
+      gpu::sync_download(stream);
+    } else {
+      CUDA_CHECK(cudaMemcpy2DAsync(b.latents.clean + std::size_t(win.pin_video.begin) * ctx.hw, pitch,
+                                   b.denoised + std::size_t(src_v) * ctx.hw, pitch, width, latent_channels,
+                                   cudaMemcpyDeviceToDevice, stream));
+    }
   }
   if (!ctx.audio_forced && ctx.win_a_floats > 0 && !win.pin_audio.empty()) {
     const int src_a = (win.audio_begin + win.pin_audio.begin) - prev.audio_begin;
@@ -716,7 +752,7 @@ void copy_carry_d2d(const Buffers& b, const WindowContext& ctx, const ContextWin
 
 void upload_phase1_window(const Buffers& b, const Request& base, std::span<const ContextWindow> windows,
                           const WindowContext& ctx, std::size_t wi, SeqStaging& st,
-                          std::pair<PinSpan, PinSpan>& prev_mask_sig, cudaStream_t stream) {
+                          std::pair<PinSpan, PinSpan>& prev_mask_sig, float carry_damp, cudaStream_t stream) {
   const ContextWindow& win = windows[wi];
   upload_cond_tail(b, ctx, win, st.cond_v, st.cond_a, stream);
 
@@ -754,7 +790,7 @@ void upload_phase1_window(const Buffers& b, const Request& base, std::span<const
         CUDA_CHECK(cudaMemsetAsync(b.latents.clean + ctx.win_v_floats, 0, ctx.win_a_floats * sizeof(float), stream));
       }
     }
-    if (wi > 0) copy_carry_d2d(b, ctx, windows[wi - 1], win, stream);
+    if (wi > 0) copy_carry_d2d(b, base, ctx, windows[wi - 1], win, carry_damp, stream);
 
     if (base.noise_video.size() >= ctx.total_v_floats) {
       if (ctx.has_video_mask) {
@@ -858,8 +894,9 @@ void run_phase1_steps(Model& model, const Request& base, const WindowContext& ct
 SeqState run_sequential_phase(Model& model, const Request& base, std::span<const ContextWindow> windows,
                               WindowContext& ctx, RestoreReblock& restore_reblock, QkvStatsBank& qkv_bank,
                               WindowProgress& wp, Result& result, cudaStream_t stream,
-                              const std::filesystem::path& ckpt_path = {}, SeqState* resume_seq = nullptr,
-                              std::size_t start_wi = 0, int resume_owned_v = 0, int resume_owned_a = 0) {
+                              const std::filesystem::path& ckpt_path = {}, float carry_damp = 0.f,
+                              SeqState* resume_seq = nullptr, std::size_t start_wi = 0, int resume_owned_v = 0,
+                              int resume_owned_a = 0) {
   const Buffers& b = model.buffers;
   const bool need_step_noise = noise_count(base.sampler, base.sigmas) > 0;
   SeqStaging st(ctx.win_v_floats, ctx.win_a_floats, b.latents.mask != nullptr, ctx.has_video_mask,
@@ -888,7 +925,7 @@ SeqState run_sequential_phase(Model& model, const Request& base, std::span<const
     const ContextWindow& win = windows[wi];
     model.buffers.qkv_stats_valid.fill(false);
     activate_window(model, windows, ctx, wi, stream, true);
-    upload_phase1_window(b, base, windows, ctx, wi, st, prev_mask_sig, stream);
+    upload_phase1_window(b, base, windows, ctx, wi, st, prev_mask_sig, carry_damp, stream);
 
     const bool win_can_reblock = use_p1_reblock && plan::spark::sparse_rows(win.layout.plan) == ctx.phase1_reblock_sparse;
     if (win_can_reblock) model.plan.reblock_cache = std::move(restore_reblock.phase1);
@@ -1365,7 +1402,7 @@ Request make_window_request(const Request& base, std::span<const ContextWindow> 
 
 Result render_windowed(Model& model, const Request& base, std::span<const ContextWindow> windows,
                        const plan::Settings& attention, cudaStream_t stream, int seq_steps,
-                       const std::filesystem::path& checkpoint_path) {
+                       const std::filesystem::path& checkpoint_path, float carry_damp) {
   if (windows.empty()) throw std::runtime_error("sampler: render_windowed requires at least one window");
   if (!base.control_latent.empty())
     throw std::runtime_error("sampler: render_windowed does not support --controlnet yet; use --window-frames 0 or lower --frames/--size");
@@ -1432,13 +1469,13 @@ Result render_windowed(Model& model, const Request& base, std::span<const Contex
     } else if (has_ckpt && loaded_hdr.phase == 1 && loaded_hdr.done_wi > 0 && loaded_hdr.done_wi <= windows.size()) {
       SeqState resume_st{std::move(loaded_v), std::move(loaded_a)};
       SeqState seq = run_sequential_phase(model, base, windows, ctx, restore_reblock, qkv_bank, wp, result, stream,
-                                          checkpoint_path, &resume_st, std::size_t(loaded_hdr.done_wi),
+                                          checkpoint_path, carry_damp, &resume_st, std::size_t(loaded_hdr.done_wi),
                                           loaded_hdr.owned_v, loaded_hdr.owned_a);
       x_video = std::move(seq.video);
       x_audio = std::move(seq.audio);
     } else {
       SeqState seq = run_sequential_phase(model, base, windows, ctx, restore_reblock, qkv_bank, wp, result, stream,
-                                          checkpoint_path);
+                                          checkpoint_path, carry_damp);
       x_video = std::move(seq.video);
       x_audio = std::move(seq.audio);
     }

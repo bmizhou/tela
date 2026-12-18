@@ -83,6 +83,7 @@ struct Options : engine::Options {
   int window_overlap = 0;
   bool is_window_rope_global = false;
   engine::WindowBlend window_blend{};
+  float window_carry_damp = 0.f;
   std::filesystem::path window_checkpoint;
   std::filesystem::path dwd_adapter;
   LatentUpscalerSpec latent_upscaler;

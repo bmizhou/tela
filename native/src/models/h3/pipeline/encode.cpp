@@ -543,11 +543,14 @@ void pack_request_from_encoded(const model::Options& opts, model::Model& model, 
                             : (s.window_schedule.carry_tokens > 0 ? s.window_schedule.carry_tokens : s.wplan.overlap_t);
   const int carry_f = carry_tok > 0 ? engine::window_pixel_frames(carry_tok) : 0;
   log("context_window",
-      std::format("mode={} total_t={} ({}f) W={} ({}f) S={} O={} windows={} rope={} blend={} seq_steps={}/{} carry={}({}f)",
+      std::format("mode={} total_t={} ({}f) W={} ({}f) S={} O={} windows={} rope={} blend={} seq_steps={}/{} carry={}({}f){}",
                   s.wplan.auto_windowed ? "auto" : "explicit", s.geometry.video_t, s.geometry.frames,
                   s.wplan.window_t, engine::window_pixel_frames(s.wplan.window_t), s.wplan.stride_t, s.wplan.overlap_t,
                   s.wplan.windows.size(), opts.is_window_rope_global ? "global" : "local", blend_label,
-                  s.window_schedule.seq_steps, steps, carry_tok, carry_f));
+                  s.window_schedule.seq_steps, steps, carry_tok, carry_f,
+                  (opts.window_carry_damp > 0.f && carry_tok > 0)
+                      ? std::format(" carry_damp={:.2f}", opts.window_carry_damp)
+                      : std::string{}));
   if (s.wplan.auto_windowed) {
     const double need_gib = double(s.wplan.est_single_pass_bytes) / double(std::size_t(1) << 30);
     const double bud_gib = double(eff_budget_bytes) / double(std::size_t(1) << 30);
